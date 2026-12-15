@@ -248,15 +248,32 @@ def _require_session(session_secret: str, cookie: str | None) -> Session:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
 
-def ui_session_dependency(session_secret: str | None):
-    """Build a FastAPI dependency returning the UI session (or ``None`` if off)."""
+def ui_session_dependency(session_secret: str | None, agent_token: str | None = None):
+    """Build a FastAPI dependency returning the UI session (or ``None`` if off).
+
+    A valid ``Authorization: Bearer <agent_token>`` header authorizes the request
+    without a cookie, which is how the CLI reaches management routes. Any other
+    bearer header is rejected instead of silently falling back to cookie auth.
+    """
 
     if session_secret is not None and not session_secret:
         raise ValueError("session secret must not be empty")
+    if agent_token is not None and not agent_token:
+        raise ValueError("agent token must not be empty")
 
     async def dependency(
         cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE_NAME)] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> Session | None:
+        token = parse_bearer(authorization)
+        if token is not None:
+            if agent_token is not None and verify_token(agent_token, token):
+                return None
+            raise HTTPException(
+                status_code=401,
+                detail="invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         if session_secret is None:
             return None
         return _require_session(session_secret, cookie)
@@ -264,16 +281,28 @@ def ui_session_dependency(session_secret: str | None):
     return dependency
 
 
-def mutation_dependency(session_secret: str | None):
+def mutation_dependency(session_secret: str | None, agent_token: str | None = None):
     """Build a FastAPI dependency that enforces login and CSRF on mutations."""
 
     if session_secret is not None and not session_secret:
         raise ValueError("session secret must not be empty")
+    if agent_token is not None and not agent_token:
+        raise ValueError("agent token must not be empty")
 
     async def dependency(
         cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE_NAME)] = None,
         x_csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> Session | None:
+        token = parse_bearer(authorization)
+        if token is not None:
+            if agent_token is not None and verify_token(agent_token, token):
+                return None
+            raise HTTPException(
+                status_code=401,
+                detail="invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         if session_secret is None:
             return None
         session = _require_session(session_secret, cookie)

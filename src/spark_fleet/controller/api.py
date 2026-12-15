@@ -45,9 +45,11 @@ from spark_fleet.shared.security import (
     SessionError,
     login_session,
     mutation_dependency,
+    parse_bearer,
     session_cookie_settings,
     ui_session_dependency,
     verify_session,
+    verify_token,
 )
 
 _NAME_RE = re.compile(NAME_PATTERN)
@@ -91,8 +93,8 @@ def build_app(
     app = FastAPI(title="spark-fleet controller", lifespan=lifespan)
     recipes_dir = Path(recipes_dir)
     client_factory = client_factory or AgentClient
-    session_dep = ui_session_dependency(session_secret)
-    mutation_dep = mutation_dependency(session_secret)
+    session_dep = ui_session_dependency(session_secret, agent_token)
+    mutation_dep = mutation_dependency(session_secret, agent_token)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -137,6 +139,15 @@ def build_app(
     @app.get("/api/session")
     def session_status(request: Request) -> dict[str, Any]:
         enabled = ui_password is not None
+        bearer = parse_bearer(request.headers.get("authorization"))
+        if bearer is not None:
+            if verify_token(agent_token, bearer):
+                return {"enabled": enabled, "authenticated": True, "csrf": None}
+            raise HTTPException(
+                status_code=401,
+                detail="invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         authenticated = False
         csrf = None
         if enabled:
