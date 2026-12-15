@@ -808,3 +808,43 @@ def test_lazy_login_retry_respects_poll_budget(tmp_path, family):
             client.wait_model_job("n", "j", on_state=lambda job: None)
     assert exc.value.exit_code == EXIT_JOB
     assert poll_calls == 2
+
+
+@pytest.mark.parametrize("operation", ["request", "stream", "login"])
+def test_cookies_cleared_when_response_read_fails(tmp_path, monkeypatch, operation):
+    seen = {}
+
+    class BrokenBody(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("disconnected")
+            yield b""
+
+    def handler(request):
+        seen[request.url.path] = request.headers
+        if request.url.path in ("/api/nodes", "/api/login"):
+            return httpx.Response(
+                200, headers={"set-cookie": "other=secret; Path=/"}, stream=BrokenBody()
+            )
+        return httpx.Response(200, json={})
+
+    client = ControllerClient(make_settings(tmp_path), transport=httpx.MockTransport(handler))
+    if operation == "stream":
+        send = client._client.send
+
+        def broken_send(request, **kwargs):
+            response = send(request, **kwargs)
+            if request.url.path == "/api/nodes":
+                response.read()
+            return response
+
+        monkeypatch.setattr(client._client, "send", broken_send)
+    with pytest.raises(CliError) as exc:
+        if operation == "request":
+            client.request("GET", "/api/nodes")
+        elif operation == "stream":
+            list(client.stream("/api/nodes"))
+        else:
+            client.login("pw")
+    assert exc.value.exit_code == EXIT_NETWORK
+    client.request("GET", "/v1/models")
+    assert "cookie" not in seen["/v1/models"]

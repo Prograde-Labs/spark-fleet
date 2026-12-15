@@ -182,7 +182,8 @@ class ControllerClient:
             )
         except httpx.HTTPError as exc:
             raise CliError(f"{method} {path} failed: {exc}", EXIT_NETWORK) from exc
-        self._client.cookies.clear()
+        finally:
+            self._client.cookies.clear()
 
         if response.status_code in _AUTH_STATUSES:
             status = response.status_code
@@ -242,7 +243,8 @@ class ControllerClient:
             response = self._client.send(request, stream=True)
         except httpx.HTTPError as exc:
             raise CliError(f"GET {path} failed: {exc}", EXIT_NETWORK) from exc
-        self._client.cookies.clear()
+        finally:
+            self._client.cookies.clear()
         try:
             if response.status_code in _AUTH_STATUSES:
                 status = response.status_code
@@ -286,7 +288,8 @@ class ControllerClient:
             )
         except httpx.HTTPError as exc:
             raise CliError(f"POST /api/login failed: {exc}", EXIT_NETWORK) from exc
-        self._client.cookies.clear()
+        finally:
+            self._client.cookies.clear()
         if response.status_code in _AUTH_STATUSES:
             # A rejected login also proves the cached session is unusable.
             self._clear_session()
