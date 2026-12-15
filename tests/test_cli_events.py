@@ -224,3 +224,23 @@ def test_events_deadline_survives_keepalive(tmp_path):
     start = time.monotonic()
     assert args.func(cli, args) == 0
     assert time.monotonic() - start < 0.4
+
+
+def test_deadline_stream_uses_bounded_queue(monkeypatch):
+    import queue
+    import time
+
+    from spark_fleet.cli.commands import events
+
+    queues = []
+    original_queue = queue.Queue
+
+    def make_queue(*args, **kwargs):
+        result = original_queue(*args, **kwargs)
+        queues.append(result)
+        return result
+
+    monkeypatch.setattr(events.queue, "Queue", make_queue)
+    lines = events._deadline_lines(iter(["line"]), time.monotonic() + 1)
+    assert list(lines) == ["line"]
+    assert queues[0].maxsize > 0

@@ -161,6 +161,16 @@ class ControllerClient:
         retry: bool,
         timeout: float | None,
     ) -> Any:
+        deadline = None if timeout is None else self._clock() + timeout
+
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            budget = deadline - self._clock()
+            if budget <= 0:
+                raise CliError(f"{method} {path} timed out", EXIT_NETWORK)
+            return budget
+
         try:
             response = self._client.request(
                 method,
@@ -172,15 +182,16 @@ class ControllerClient:
             )
         except httpx.HTTPError as exc:
             raise CliError(f"{method} {path} failed: {exc}", EXIT_NETWORK) from exc
+        self._client.cookies.clear()
 
         if response.status_code in _AUTH_STATUSES:
             status = response.status_code
             self._clear_session()
             detail = self._response_detail(method, path, response, "authentication failed")
             if status == 401 and retry and not self.settings.token and self.settings.password:
-                self.login(self.settings.password)
+                self.login(self.settings.password, timeout=remaining())
                 return self._send(
-                    method, path, params=params, json=json, retry=False, timeout=timeout
+                    method, path, params=params, json=json, retry=False, timeout=remaining()
                 )
             raise CliError(detail, EXIT_AUTH, status=status)
         if response.status_code >= 400:
@@ -231,6 +242,7 @@ class ControllerClient:
             response = self._client.send(request, stream=True)
         except httpx.HTTPError as exc:
             raise CliError(f"GET {path} failed: {exc}", EXIT_NETWORK) from exc
+        self._client.cookies.clear()
         try:
             if response.status_code in _AUTH_STATUSES:
                 status = response.status_code
@@ -263,16 +275,18 @@ class ControllerClient:
         finally:
             response.close()
 
-    def login(self, password: str) -> dict[str, Any]:
+    def login(self, password: str, *, timeout: float | None = None) -> dict[str, Any]:
         """Log in, cache the session, and return the controller's payload."""
         try:
             response = self._client.post(
                 "/api/login",
                 json={"password": password},
                 headers=self._headers("/api/login", "POST"),
+                timeout=self._client.timeout if timeout is None else timeout,
             )
         except httpx.HTTPError as exc:
             raise CliError(f"POST /api/login failed: {exc}", EXIT_NETWORK) from exc
+        self._client.cookies.clear()
         if response.status_code in _AUTH_STATUSES:
             # A rejected login also proves the cached session is unusable.
             self._clear_session()
@@ -303,7 +317,6 @@ class ControllerClient:
             )
         csrf = payload.get("csrf")
         cookie = response.cookies.get(SESSION_COOKIE_NAME)
-        self._client.cookies.clear()
         if not isinstance(csrf, str) or not cookie:
             raise CliError("login response did not include a session", EXIT_ERROR)
         # The session cache is read by other processes, so its expiry must be

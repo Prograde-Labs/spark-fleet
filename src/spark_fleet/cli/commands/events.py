@@ -73,7 +73,7 @@ def stream_events(cli, args) -> int:
 
 
 def _deadline_lines(lines, deadline):
-    items = queue.Queue()
+    items = queue.Queue(maxsize=1000)
     stop = threading.Event()
     end = object()
 

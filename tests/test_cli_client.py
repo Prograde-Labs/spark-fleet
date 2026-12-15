@@ -746,3 +746,65 @@ def test_login_cookie_not_sent_to_public_routes(tmp_path):
     client.request("POST", "/api/nodes")
     assert all("cookie" not in seen[path] for path in ("/health", "/v1/models"))
     assert seen["/api/nodes"]["x-csrf-token"] == "x"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_response_cookies_never_reach_public_routes(tmp_path, stream):
+    seen = {}
+
+    def handler(request):
+        seen[request.url.path] = request.headers
+        if request.url.path == "/api/nodes":
+            return httpx.Response(200, json={}, headers={"set-cookie": "other=secret; Path=/"})
+        return httpx.Response(200, json={})
+
+    client = ControllerClient(make_settings(tmp_path), transport=httpx.MockTransport(handler))
+    if stream:
+        list(client.stream("/api/nodes"))
+    else:
+        client.request("GET", "/api/nodes")
+    client.request("GET", "/v1/models")
+    assert "cookie" not in seen["/v1/models"]
+
+
+@pytest.mark.parametrize("family", ["controller", "agent", "model"])
+def test_lazy_login_retry_respects_poll_budget(tmp_path, family):
+    now = [0.0]
+    poll_calls = 0
+
+    def handler(request):
+        nonlocal poll_calls
+        read_timeout = request.extensions["timeout"]["read"]
+        if request.url.path == "/api/login":
+            assert read_timeout == pytest.approx(0.8)
+            now[0] = 0.6
+            return httpx.Response(
+                200,
+                json={"csrf": "csrf"},
+                headers={"set-cookie": "spark_fleet_session=cookie; Path=/"},
+            )
+        poll_calls += 1
+        if poll_calls == 1:
+            assert read_timeout == pytest.approx(1.0)
+            now[0] = 0.2
+            return httpx.Response(401, json={"detail": "login required"})
+        assert read_timeout == pytest.approx(0.4)
+        now[0] = 1.1
+        return httpx.Response(
+            200, json={"job": {"status": "succeeded", "state": "succeeded"}, "events": []}
+        )
+
+    client = ControllerClient(
+        make_settings(tmp_path, password="pw", wait_timeout=1),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: now[0],
+    )
+    with pytest.raises(CliError) as exc:
+        if family == "controller":
+            client.wait_job("j", on_event=lambda event: None)
+        elif family == "agent":
+            client.wait_agent_job("n", "j", on_state=lambda job: None)
+        else:
+            client.wait_model_job("n", "j", on_state=lambda job: None)
+    assert exc.value.exit_code == EXIT_JOB
+    assert poll_calls == 2
