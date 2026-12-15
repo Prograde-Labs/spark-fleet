@@ -26,6 +26,8 @@ from spark_fleet.shared.security import (
 
 POLL_INTERVAL_SECONDS = 2.0
 _MUTATING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+_AUTH_STATUSES = (401, 403)
+_TERMINAL_STATES = ("succeeded", "failed", "cancelled")
 
 
 def encode_segment(value: object) -> str:
@@ -88,6 +90,19 @@ class ControllerClient:
     def close(self) -> None:
         self._client.close()
 
+    def _clear_session(self) -> None:
+        """Forget the cached session in memory and on disk.
+
+        Any 401 or 403 proves the cached session is no longer usable, so the
+        cache must not survive the failed request. Re-authenticating writes a
+        fresh entry.
+        """
+        self._session = None
+        # A bearer token lives in settings, not in the session cache, so requests
+        # will keep sending ``Authorization`` and the mode must stay truthful.
+        self._mode = "bearer" if self.settings.token else "open"
+        delete_session(self.settings.url, self.settings.session_file)
+
     def _headers(self, method: str) -> dict[str, str]:
         headers: dict[str, str] = {}
         if self.settings.token:
@@ -124,20 +139,16 @@ class ControllerClient:
         except httpx.HTTPError as exc:
             raise CliError(f"{method} {path} failed: {exc}", EXIT_NETWORK) from exc
 
-        if response.status_code == 401 and retry and not self.settings.token:
-            self._session = None
-            self._mode = "open"
-            delete_session(self.settings.url, self.settings.session_file)
-            if self.settings.password:
-                self.login(self.settings.password)
-                return self._send(method, path, params=params, json=json, retry=False)
-            raise CliError(_detail(response) or "authentication failed", EXIT_AUTH, status=401)
-        if response.status_code in (401, 403):
-            raise CliError(
-                _detail(response) or "authentication failed",
-                EXIT_AUTH,
-                status=response.status_code,
-            )
+        if response.status_code in _AUTH_STATUSES:
+            status = response.status_code
+            detail = _detail(response) or "authentication failed"
+            if status == 401 and retry and not self.settings.token:
+                self._clear_session()
+                if self.settings.password:
+                    self.login(self.settings.password)
+                    return self._send(method, path, params=params, json=json, retry=False)
+            self._clear_session()
+            raise CliError(detail, EXIT_AUTH, status=status)
         if response.status_code >= 400:
             raise CliError(
                 _detail(response) or response.reason_phrase,
@@ -171,40 +182,63 @@ class ControllerClient:
         except httpx.HTTPError as exc:
             raise CliError(f"GET {path} failed: {exc}", EXIT_NETWORK) from exc
         try:
-            if response.status_code == 401 and retry and not self.settings.token:
-                response.close()
-                self._session = None
-                self._mode = "open"
-                delete_session(self.settings.url, self.settings.session_file)
-                if self.settings.password:
-                    self.login(self.settings.password)
-                    yield from self._stream(path, params=params, retry=False)
-                    return
-                raise CliError("authentication failed", EXIT_AUTH, status=401)
+            if response.status_code in _AUTH_STATUSES:
+                response.read()
+                status = response.status_code
+                detail = _detail(response) or "authentication failed"
+                if status == 401 and retry and not self.settings.token:
+                    response.close()
+                    self._clear_session()
+                    if self.settings.password:
+                        self.login(self.settings.password)
+                        yield from self._stream(path, params=params, retry=False)
+                        return
+                self._clear_session()
+                raise CliError(detail, EXIT_AUTH, status=status)
             if response.status_code >= 400:
                 response.read()
                 raise CliError(
                     _detail(response),
-                    EXIT_AUTH if response.status_code in (401, 403) else EXIT_ERROR,
+                    EXIT_ERROR,
                     status=response.status_code,
                 )
-            yield from response.iter_lines()
+            try:
+                yield from response.iter_lines()
+            except httpx.HTTPError as exc:
+                raise CliError(f"GET {path} failed: {exc}", EXIT_NETWORK) from exc
         finally:
             response.close()
 
     def login(self, password: str) -> None:
         try:
-            response = self._client.post("/api/login", json={"password": password})
+            response = self._client.post(
+                "/api/login",
+                json={"password": password},
+                headers=self._headers("POST"),
+            )
         except httpx.HTTPError as exc:
             raise CliError(f"POST /api/login failed: {exc}", EXIT_NETWORK) from exc
         if response.status_code >= 400:
             raise CliError(
                 _detail(response) or "login failed",
+                EXIT_AUTH if response.status_code in _AUTH_STATUSES else EXIT_ERROR,
+                status=response.status_code,
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise CliError(
+                "login response was not valid JSON",
+                EXIT_ERROR,
+                status=response.status_code,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise CliError(
+                "login response is malformed",
                 EXIT_ERROR,
                 status=response.status_code,
             )
-        payload = response.json()
-        csrf = payload.get("csrf") if isinstance(payload, dict) else None
+        csrf = payload.get("csrf")
         cookie = response.cookies.get(SESSION_COOKIE_NAME)
         if not isinstance(csrf, str) or not cookie:
             raise CliError("login response did not include a session", EXIT_ERROR)
@@ -220,9 +254,7 @@ class ControllerClient:
 
     def logout(self) -> None:
         self.request("POST", "/api/logout")
-        self._session = None
-        self._mode = "open"
-        delete_session(self.settings.url, self.settings.session_file)
+        self._clear_session()
 
     def wait_job(
         self,
@@ -232,29 +264,29 @@ class ControllerClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         timeout = self.settings.wait_timeout if timeout is None else timeout
-        started = self._clock()
+        deadline = None if not timeout else self._clock() + timeout
         after_id = 0
         while True:
             payload = self.request("GET", f"/api/jobs/{encode_segment(job_id)}")
             job = payload.get("job") if isinstance(payload, dict) else None
-            events = payload.get("events") if isinstance(payload, dict) else None
             if not isinstance(job, dict):
-                raise CliError("job response is malformed", EXIT_ERROR)
-            for event in events or []:
+                raise CliError(f"job {job_id} response is malformed", EXIT_ERROR)
+            status = job.get("status")
+            if not isinstance(status, str):
+                raise CliError(f"job {job_id} response is malformed", EXIT_ERROR)
+            events = payload.get("events")
+            if not isinstance(events, list):
+                events = []
+            for event in events:
                 if not isinstance(event, dict):
                     continue
                 event_id = event.get("id")
                 if isinstance(event_id, int) and event_id > after_id:
                     after_id = event_id
                     on_event(event)
-            status = job.get("status")
-            if status in ("succeeded", "failed", "cancelled"):
+            if status in _TERMINAL_STATES:
                 return job
-            if timeout and self._clock() - started >= timeout:
-                raise CliError(
-                    f"job {job_id} timed out in state {status!r}", EXIT_JOB
-                )
-            self._sleep(POLL_INTERVAL_SECONDS)
+            self._wait_for_next_poll(deadline, f"job {job_id} timed out in state {status!r}")
 
     def wait_agent_job(
         self,
@@ -265,7 +297,7 @@ class ControllerClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         timeout = self.settings.wait_timeout if timeout is None else timeout
-        started = self._clock()
+        deadline = None if not timeout else self._clock() + timeout
         while True:
             payload = self.request(
                 "GET",
@@ -273,15 +305,16 @@ class ControllerClient:
             )
             job = payload.get("job") if isinstance(payload, dict) else None
             if not isinstance(job, dict):
-                raise CliError("agent job response is malformed", EXIT_ERROR)
+                raise CliError(f"agent job {job_id} response is malformed", EXIT_ERROR)
+            state = job.get("state")
+            if not isinstance(state, str):
+                raise CliError(f"agent job {job_id} response is malformed", EXIT_ERROR)
             on_state(job)
-            if job.get("state") in ("succeeded", "failed", "cancelled"):
+            if state in _TERMINAL_STATES:
                 return job
-            if timeout and self._clock() - started >= timeout:
-                raise CliError(
-                    f"agent job {job_id} timed out in state {job.get('state')!r}", EXIT_JOB
-                )
-            self._sleep(POLL_INTERVAL_SECONDS)
+            self._wait_for_next_poll(
+                deadline, f"agent job {job_id} timed out in state {state!r}"
+            )
 
     def wait_model_job(
         self,
@@ -292,7 +325,7 @@ class ControllerClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         timeout = self.settings.wait_timeout if timeout is None else timeout
-        started = self._clock()
+        deadline = None if not timeout else self._clock() + timeout
         while True:
             payload = self.request(
                 "GET",
@@ -300,12 +333,23 @@ class ControllerClient:
             )
             job = payload.get("job") if isinstance(payload, dict) else None
             if not isinstance(job, dict):
-                raise CliError("model job response is malformed", EXIT_ERROR)
+                raise CliError(f"model job {job_id} response is malformed", EXIT_ERROR)
+            state = job.get("state")
+            if not isinstance(state, str):
+                raise CliError(f"model job {job_id} response is malformed", EXIT_ERROR)
             on_state(job)
-            if job.get("state") in ("succeeded", "failed", "cancelled"):
+            if state in _TERMINAL_STATES:
                 return job
-            if timeout and self._clock() - started >= timeout:
-                raise CliError(
-                    f"model job {job_id} timed out in state {job.get('state')!r}", EXIT_JOB
-                )
+            self._wait_for_next_poll(
+                deadline, f"model job {job_id} timed out in state {state!r}"
+            )
+
+    def _wait_for_next_poll(self, deadline: float | None, timeout_message: str) -> None:
+        """Sleep until the next poll without ever overrunning ``deadline``."""
+        if deadline is None:
             self._sleep(POLL_INTERVAL_SECONDS)
+            return
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise CliError(timeout_message, EXIT_JOB)
+        self._sleep(min(POLL_INTERVAL_SECONDS, remaining))
