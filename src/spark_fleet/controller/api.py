@@ -43,13 +43,12 @@ from spark_fleet.shared.security import (
     SESSION_COOKIE_NAME,
     AuthError,
     SessionError,
+    bearer_authorized,
     login_session,
     mutation_dependency,
-    parse_bearer,
     session_cookie_settings,
     ui_session_dependency,
     verify_session,
-    verify_token,
 )
 
 _NAME_RE = re.compile(NAME_PATTERN)
@@ -139,15 +138,8 @@ def build_app(
     @app.get("/api/session")
     def session_status(request: Request) -> dict[str, Any]:
         enabled = ui_password is not None
-        bearer = parse_bearer(request.headers.get("authorization"))
-        if bearer is not None:
-            if verify_token(agent_token, bearer):
-                return {"enabled": enabled, "authenticated": True, "csrf": None}
-            raise HTTPException(
-                status_code=401,
-                detail="invalid bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        if bearer_authorized(request.headers.get("authorization"), agent_token):
+            return {"enabled": enabled, "authenticated": True, "csrf": None}
         authenticated = False
         csrf = None
         if enabled:

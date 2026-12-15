@@ -248,12 +248,34 @@ def _require_session(session_secret: str, cookie: str | None) -> Session:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
 
+def bearer_authorized(authorization: str | None, agent_token: str | None) -> bool:
+    """Report whether a bearer header authorizes the request.
+
+    ``False`` means no ``Authorization`` header was sent, so the caller may fall
+    back to cookie or anonymous access. A header that is present but is not a
+    well-formed bearer carrying the configured agent token raises 401 instead:
+    a garbled or stale header must not silently degrade to cookie access.
+    """
+
+    if authorization is None:
+        return False
+    token = parse_bearer(authorization)
+    if token is None or agent_token is None or not verify_token(agent_token, token):
+        raise HTTPException(
+            status_code=401,
+            detail="invalid bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return True
+
+
 def ui_session_dependency(session_secret: str | None, agent_token: str | None = None):
     """Build a FastAPI dependency returning the UI session (or ``None`` if off).
 
     A valid ``Authorization: Bearer <agent_token>`` header authorizes the request
-    without a cookie, which is how the CLI reaches management routes. Any other
-    bearer header is rejected instead of silently falling back to cookie auth.
+    without a cookie, which is how the CLI reaches management routes. A header
+    that is present but malformed or wrong is rejected instead of falling back to
+    cookie auth.
     """
 
     if session_secret is not None and not session_secret:
@@ -265,15 +287,8 @@ def ui_session_dependency(session_secret: str | None, agent_token: str | None = 
         cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE_NAME)] = None,
         authorization: Annotated[str | None, Header()] = None,
     ) -> Session | None:
-        token = parse_bearer(authorization)
-        if token is not None:
-            if agent_token is not None and verify_token(agent_token, token):
-                return None
-            raise HTTPException(
-                status_code=401,
-                detail="invalid bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        if bearer_authorized(authorization, agent_token):
+            return None
         if session_secret is None:
             return None
         return _require_session(session_secret, cookie)
@@ -294,15 +309,8 @@ def mutation_dependency(session_secret: str | None, agent_token: str | None = No
         x_csrf_token: Annotated[str | None, Header(alias=CSRF_HEADER_NAME)] = None,
         authorization: Annotated[str | None, Header()] = None,
     ) -> Session | None:
-        token = parse_bearer(authorization)
-        if token is not None:
-            if agent_token is not None and verify_token(agent_token, token):
-                return None
-            raise HTTPException(
-                status_code=401,
-                detail="invalid bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        if bearer_authorized(authorization, agent_token):
+            return None
         if session_secret is None:
             return None
         session = _require_session(session_secret, cookie)
