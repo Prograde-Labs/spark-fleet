@@ -84,19 +84,20 @@ def _emit_event(event) -> None:
 
 
 def _wait(cli, payload, wait: bool) -> int:
-    job_id = payload.get("job_id")
-    if not isinstance(job_id, str):
+    job_id = payload.get("job_id") if isinstance(payload, dict) else None
+    if not isinstance(job_id, str) or not job_id:
         raise CliError("controller did not return a job id", EXIT_ERROR)
     if not wait:
         return cli.output(payload, lambda data: print(data["job_id"]))
-    job = cli.client.wait_job(job_id, on_event=_emit_event)
+    payload = cli.client.wait_job(job_id, on_event=_emit_event, include_response=True)
+    job = payload["job"]
     if cli.json:
-        print_json(job)
+        print_json(payload)
     else:
-        print(job.get("status"))
+        print(job["status"])
         if job.get("error"):
             print(job["error"], file=sys.stderr)
-    return EXIT_OK if job.get("status") == "succeeded" else EXIT_JOB
+    return EXIT_OK if job["status"] == "succeeded" else EXIT_JOB
 
 
 def list_deployments(cli, args) -> int:
@@ -203,9 +204,9 @@ def role_logs(cli, args) -> int:
     if args.follow:
         for line in cli.client.stream(f"{path}/stream", params=params):
             if cli.json:
-                print(json.dumps({"line": line}, sort_keys=True))
+                print(json.dumps({"line": line}, sort_keys=True), flush=True)
             else:
-                print(line)
+                print(line, flush=True)
         return EXIT_OK
     payload = cli.client.request("GET", path, params=params)
     return cli.output(payload, lambda data: print(data.get("logs", "")))

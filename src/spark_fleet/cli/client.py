@@ -301,6 +301,7 @@ class ControllerClient:
         *,
         on_event: Callable[[dict[str, Any]], None],
         timeout: float | None = None,
+        include_response: bool = False,
     ) -> dict[str, Any]:
         timeout = self.settings.wait_timeout if timeout is None else timeout
         deadline = None if not timeout else self._clock() + timeout
@@ -330,7 +331,7 @@ class ControllerClient:
                     after_id = event_id
                     on_event(event)
             if status in _TERMINAL_STATES:
-                return job
+                return payload if include_response else job
 
     def wait_agent_job(
         self,
