@@ -8,6 +8,7 @@ from spark_fleet.cli.client import encode_path, encode_segment
 from spark_fleet.cli.output import (
     EXIT_JOB,
     EXIT_OK,
+    CliError,
     print_fields,
     print_json,
     print_table,
@@ -97,6 +98,8 @@ def download_model(cli, args) -> int:
     if not args.wait:
         return cli.output(payload, _render_download)
 
+    submission_errors = payload.get("errors", [])
+    errors = list(submission_errors)
     finished = []
     for item in payload.get("jobs", []):
         last = {"state": None}
@@ -107,17 +110,23 @@ def download_model(cli, args) -> int:
                 last["state"] = state
                 print(f"{node_id}: {state}", file=sys.stderr)
 
-        job = cli.client.wait_model_job(
-            item["node_id"], item["job_id"], on_state=on_state
-        )
+        try:
+            job = cli.client.wait_model_job(
+                item["node_id"], item["job_id"], on_state=on_state
+            )
+        except CliError as exc:
+            if exc.exit_code != EXIT_JOB:
+                raise
+            errors.append({"node_id": item["node_id"], "error": str(exc)})
+            print(f"{item['node_id']}: {exc}", file=sys.stderr)
+            continue
         finished.append({"node_id": item["node_id"], "job": job})
-    errors = payload.get("errors", [])
     if cli.json:
         print_json({"jobs": finished, "errors": errors})
     else:
         for item in finished:
             print(f"{item['node_id']}: {item['job'].get('state')}")
-        for error in errors:
+        for error in submission_errors:
             print(f"{error.get('node_id')}: {error.get('error')}", file=sys.stderr)
     failed = bool(errors) or any(
         item["job"].get("state") != "succeeded" for item in finished

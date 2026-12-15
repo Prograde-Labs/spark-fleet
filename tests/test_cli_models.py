@@ -102,6 +102,48 @@ def test_models_download_waits_and_fails_on_error(tmp_path, capsys):
     assert "unreachable" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_models_download_waits_for_later_jobs_after_timeout(tmp_path, capsys, json_mode):
+    def handler(request):
+        if request.url.path == "/api/models/download":
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [
+                        {"node_id": "spark-01", "job_id": "job-1"},
+                        {"node_id": "spark-02", "job_id": "job-2"},
+                    ],
+                    "errors": [],
+                },
+            )
+        if request.url.path == "/api/models/jobs/spark-01/job-1":
+            return httpx.Response(
+                200, json={"node_id": "spark-01", "job": {"id": "job-1", "state": "running"}}
+            )
+        assert request.url.path == "/api/models/jobs/spark-02/job-2"
+        return httpx.Response(
+            200, json={"node_id": "spark-02", "job": {"id": "job-2", "state": "succeeded"}}
+        )
+
+    cli = make_cli(handler, tmp_path, json_mode=json_mode, wait_timeout=0.05)
+    args = build_parser().parse_args(
+        ["models", "download", "org/model", "--node", "spark-01", "--node", "spark-02", "--wait"]
+    )
+
+    assert args.func(cli, args) == EXIT_JOB
+    output = capsys.readouterr()
+    timeout_error = "model job job-1 timed out in state 'running'"
+    assert output.err.count(f"spark-01: {timeout_error}") == 1
+    assert "spark-02: succeeded" in output.err
+    if json_mode:
+        assert json.loads(output.out) == {
+            "jobs": [{"node_id": "spark-02", "job": {"id": "job-2", "state": "succeeded"}}],
+            "errors": [{"node_id": "spark-01", "error": timeout_error}],
+        }
+    else:
+        assert "spark-02: succeeded" in output.out
+
+
 def test_models_remove_sends_confirm_and_requires_yes(tmp_path):
     seen = {}
 
