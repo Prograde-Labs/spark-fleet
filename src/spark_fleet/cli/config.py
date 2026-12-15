@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import math
 import os
 import tempfile
 import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -87,8 +90,12 @@ def normalize_url(value: str) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc}{parsed.path.rstrip('/')}"
 
 
-def _load_toml(path: Path) -> dict[str, Any]:
+def _load_toml(path: Path, *, required: bool = False) -> dict[str, Any]:
     if not path.is_file():
+        if required:
+            if path.exists():
+                raise ConfigError(f"config file is not a regular file: {path}")
+            raise ConfigError(f"config file not found: {path}")
         return {}
     try:
         with path.open("rb") as handle:
@@ -112,6 +119,8 @@ def _string(value: Any, name: str) -> str:
 def _number(value: Any, name: str, *, allow_zero: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{name} must be a number")
+    if not math.isfinite(value):
+        raise ConfigError(f"{name} must be a finite number")
     if value < 0 or (value == 0 and not allow_zero):
         raise ConfigError(f"{name} must be {'non-negative' if allow_zero else 'positive'}")
     return float(value)
@@ -128,8 +137,9 @@ def load_settings(
 ) -> Settings:
     environ = os.environ if environ is None else environ
     raw_config = getattr(args, "config", None) or environ.get("SPARK_FLEET_CONFIG")
-    config_path = Path(raw_config).expanduser() if raw_config else default_config_path(environ)
-    data = _load_toml(config_path)
+    explicit_config = bool(raw_config)
+    config_path = Path(raw_config).expanduser() if explicit_config else default_config_path(environ)
+    data = _load_toml(config_path, required=explicit_config)
 
     def pick(flag: str, env_name: str | None, key: str) -> Any:
         value = getattr(args, flag, None)
@@ -175,6 +185,28 @@ def _read_cache(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+@contextmanager
+def _cache_lock(path: Path) -> Iterator[None]:
+    """Serialise cache transactions across processes and threads.
+
+    The lock lives in a sibling ``.lock`` file so that the session cache itself
+    can keep being replaced atomically, and so that deleting the last entry
+    never races with a concurrent writer holding the lock.
+    """
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
 def _write_cache(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".session-", suffix=".tmp")
@@ -206,21 +238,23 @@ def read_session(url: str, path: Path) -> CachedSession | None:
 
 
 def write_session(url: str, session: CachedSession, path: Path) -> None:
-    data = _read_cache(path)
-    data[url] = {
-        "cookie": session.cookie,
-        "csrf": session.csrf,
-        "expires_at": session.expires_at,
-    }
-    _write_cache(path, data)
+    with _cache_lock(path):
+        data = _read_cache(path)
+        data[url] = {
+            "cookie": session.cookie,
+            "csrf": session.csrf,
+            "expires_at": session.expires_at,
+        }
+        _write_cache(path, data)
 
 
 def delete_session(url: str, path: Path) -> None:
-    data = _read_cache(path)
-    if url not in data:
-        return
-    data.pop(url)
-    if data:
-        _write_cache(path, data)
-    else:
-        path.unlink(missing_ok=True)
+    with _cache_lock(path):
+        data = _read_cache(path)
+        if url not in data:
+            return
+        data.pop(url)
+        if data:
+            _write_cache(path, data)
+        else:
+            path.unlink(missing_ok=True)

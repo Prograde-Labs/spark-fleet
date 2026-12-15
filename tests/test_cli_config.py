@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -19,6 +20,22 @@ from spark_fleet.cli.config import (
     session_path,
     write_session,
 )
+
+
+def _args(**overrides):
+    """Build the namespace the CLI parser would produce, with defaults overridden."""
+    values = {
+        "url": None,
+        "token": None,
+        "password": None,
+        "timeout": None,
+        "wait_timeout": None,
+        "json": None,
+        "yes": None,
+        "config": None,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
 
 
 def test_normalize_url_adds_scheme_and_strips_slash():
@@ -154,3 +171,68 @@ def test_unknown_config_key_error_names_keys(tmp_path):
         load_settings(args, environ={})
     assert "alpha" in str(excinfo.value)
     assert "beta" in str(excinfo.value)
+
+
+def test_non_finite_timeout_is_rejected(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("timeout = inf\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="timeout"):
+        load_settings(_args(config=str(config)), environ={})
+
+
+def test_non_finite_wait_timeout_is_rejected(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("wait_timeout = nan\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="wait_timeout"):
+        load_settings(_args(config=str(config)), environ={})
+
+
+def test_missing_explicit_config_flag_is_rejected(tmp_path):
+    missing = tmp_path / "nope.toml"
+
+    with pytest.raises(ConfigError, match="config file not found"):
+        load_settings(_args(config=str(missing)), environ={})
+
+
+def test_missing_explicit_config_env_is_rejected(tmp_path):
+    missing = tmp_path / "nope.toml"
+
+    with pytest.raises(ConfigError, match="config file not found"):
+        load_settings(_args(config=None), environ={"SPARK_FLEET_CONFIG": str(missing)})
+
+
+def test_explicit_config_directory_is_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="not a regular file"):
+        load_settings(_args(config=str(tmp_path)), environ={})
+
+
+def test_absent_default_config_is_allowed(tmp_path):
+    settings = load_settings(_args(), environ={"XDG_CONFIG_HOME": str(tmp_path)})
+
+    assert settings.url == DEFAULT_URL
+    assert settings.config_path == default_config_path({"XDG_CONFIG_HOME": str(tmp_path)})
+
+
+def test_concurrent_writes_keep_every_session(tmp_path):
+    path = tmp_path / "session.json"
+    expires_at = time.time() + 60
+    urls = [f"http://controller-{index}" for index in range(24)]
+
+    def write(url: str) -> None:
+        name = url.rsplit("-", 1)[1]
+        write_session(
+            url,
+            CachedSession(cookie=f"cookie-{name}", csrf=f"csrf-{name}", expires_at=expires_at),
+            path,
+        )
+
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+        list(pool.map(write, urls))
+
+    for index, url in enumerate(urls):
+        assert read_session(url, path) == CachedSession(
+            cookie=f"cookie-{index}", csrf=f"csrf-{index}", expires_at=expires_at
+        )
+    assert path.stat().st_mode & 0o777 == 0o600
