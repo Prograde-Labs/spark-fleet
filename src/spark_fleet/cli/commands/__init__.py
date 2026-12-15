@@ -5,7 +5,9 @@ from __future__ import annotations
 from spark_fleet.cli.commands import (
     auth,
     deployments,
+    events,
     gateway,
+    import_,
     jobs,
     metrics,
     models,
@@ -15,7 +17,20 @@ from spark_fleet.cli.commands import (
     status,
 )
 
-MODULES = (status, auth, nodes, recipes, deployments, models, jobs, metrics, settings, gateway)
+MODULES = (
+    status,
+    auth,
+    nodes,
+    recipes,
+    deployments,
+    models,
+    jobs,
+    metrics,
+    settings,
+    gateway,
+    events,
+    import_,
+)
 
 
 def register(subparsers) -> None:
