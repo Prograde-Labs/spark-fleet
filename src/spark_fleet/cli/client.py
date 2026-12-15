@@ -184,16 +184,30 @@ class ControllerClient:
             ) from exc
 
     def stream(
-        self, path: str, *, params: Mapping[str, Any] | None = None
+        self,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Iterator[str]:
-        return self._stream(path, params=params, retry=True)
+        """Yield response lines, treating an explicit read timeout as end of stream."""
+        return self._stream(path, params=params, timeout=timeout, retry=True)
 
     def _stream(
-        self, path: str, *, params: Mapping[str, Any] | None, retry: bool
+        self,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None,
+        timeout: float | None,
+        retry: bool,
     ) -> Iterator[str]:
         try:
             request = self._client.build_request(
-                "GET", path, params=params, headers=self._headers("GET")
+                "GET",
+                path,
+                params=params,
+                headers=self._headers("GET"),
+                timeout=self._client.timeout if timeout is None else timeout,
             )
             response = self._client.send(request, stream=True)
         except httpx.HTTPError as exc:
@@ -213,7 +227,7 @@ class ControllerClient:
                 ):
                     response.close()
                     self.login(self.settings.password)
-                    yield from self._stream(path, params=params, retry=False)
+                    yield from self._stream(path, params=params, timeout=timeout, retry=False)
                     return
                 raise CliError(detail, EXIT_AUTH, status=status)
             if response.status_code >= 400:
@@ -226,6 +240,10 @@ class ControllerClient:
                 )
             try:
                 yield from response.iter_lines()
+            except httpx.TimeoutException as exc:
+                if timeout is not None:
+                    return
+                raise CliError(f"GET {path} failed: {exc}", EXIT_NETWORK) from exc
             except httpx.HTTPError as exc:
                 raise CliError(f"GET {path} failed: {exc}", EXIT_NETWORK) from exc
         finally:

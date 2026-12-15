@@ -9,7 +9,7 @@ import pytest
 from cli_support import make_cli
 
 from spark_fleet.cli.main import build_parser
-from spark_fleet.cli.output import EXIT_USAGE, CliError
+from spark_fleet.cli.output import EXIT_NETWORK, EXIT_USAGE, CliError
 
 SSE = (
     "event: job.phase\n"
@@ -50,6 +50,76 @@ def test_events_text_output(tmp_path, capsys):
 
     assert args.func(cli, args) == 0
     assert "job.phase" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("duration", [None, "0.05"])
+def test_events_idle_read_timeout(tmp_path, capsys, duration):
+    seen = {}
+
+    class IdleAfterEvent(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'event: job.phase\ndata: {"phase":"load"}\n\n'
+            raise httpx.ReadTimeout("stream is idle")
+
+    def handler(request):
+        seen["read_timeout"] = request.extensions["timeout"]["read"]
+        return httpx.Response(
+            200, stream=IdleAfterEvent(), headers={"content-type": "text/event-stream"}
+        )
+
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    argv = ["--json", "events", "--type", "job"]
+    if duration is not None:
+        argv.extend(["--duration", duration])
+    args = build_parser().parse_args(argv)
+
+    if duration is None:
+        with pytest.raises(CliError) as excinfo:
+            args.func(cli, args)
+        assert excinfo.value.exit_code == EXIT_NETWORK
+        assert seen["read_timeout"] == 5.0
+    else:
+        assert args.func(cli, args) == 0
+        assert seen["read_timeout"] == 0.05
+    item = json.loads(capsys.readouterr().out)
+    assert item["type"] == "job.phase"
+    assert item["data"] == {"phase": "load"}
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('data: {"node":"spark-01"}\n\n', [("message", {"node": "spark-01"})]),
+        ("event: job.phase\n\n", []),
+        (
+            'event: job.phase\ndata: {"phase":\n: keepalive\ndata: "load"}\n\n',
+            [("job.phase", {"phase": "load"})],
+        ),
+    ],
+)
+def test_events_dispatch_sse_frames(tmp_path, capsys, body, expected):
+    def handler(request):
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    args = build_parser().parse_args(["--json", "events"])
+
+    assert args.func(cli, args) == 0
+    items = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(item["type"], item["data"]) for item in items] == expected
+
+
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_events_nonpositive_limit_is_usage_error(tmp_path, limit):
+    def handler(request):
+        pytest.fail("a nonpositive --limit must be rejected before contacting the controller")
+
+    cli = make_cli(handler, tmp_path)
+    args = build_parser().parse_args(["events", "--limit", limit])
+
+    with pytest.raises(CliError) as excinfo:
+        args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_USAGE
 
 
 def test_import_plan_maps_sources(tmp_path):
@@ -115,5 +185,17 @@ def test_import_bad_source_is_usage_error(tmp_path):
     args = build_parser().parse_args(["import", "plan", "--source", "bad"])
 
     with pytest.raises(CliError) as excinfo:
+        args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_USAGE
+
+
+def test_import_apply_validates_source_before_confirmation(tmp_path):
+    def handler(request):
+        pytest.fail("a malformed --source must be rejected before contacting the controller")
+
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    args = build_parser().parse_args(["--json", "import", "apply", "--source", "bad"])
+
+    with pytest.raises(CliError, match="invalid --source") as excinfo:
         args.func(cli, args)
     assert excinfo.value.exit_code == EXIT_USAGE

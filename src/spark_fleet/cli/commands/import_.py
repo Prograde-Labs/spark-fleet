@@ -58,11 +58,12 @@ def _render_plan(data) -> None:
 
 
 def import_apply(cli, args) -> int:
+    sources = _sources(args.source)
     if not cli.confirm("Apply import plan"):
         return 0
     payload = cli.client.request(
         "POST",
         "/api/import/apply",
-        json={"sources": _sources(args.source), "confirm": True},
+        json={"sources": sources, "confirm": True},
     )
     return cli.output(payload, lambda data: print("\n".join(data.get("created", []))))

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 
-from spark_fleet.cli.output import EXIT_OK
+from spark_fleet.cli.output import EXIT_OK, EXIT_USAGE, CliError
 
 
 def register(subparsers) -> None:
@@ -23,13 +23,13 @@ def _iter_events(lines, *, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             return
         if line == "":
-            if event_type is not None:
-                payload_text = "\n".join(data_lines) or "{}"
+            if data_lines:
+                payload_text = "\n".join(data_lines)
                 try:
                     payload = json.loads(payload_text)
                 except ValueError:
                     payload = {"raw": payload_text}
-                yield {"type": event_type, "data": payload, "ts": time.time()}
+                yield {"type": event_type or "message", "data": payload, "ts": time.time()}
             event_type = None
             data_lines = []
             continue
@@ -45,9 +45,13 @@ def _iter_events(lines, *, deadline=None):
 
 
 def stream_events(cli, args) -> int:
+    if args.limit is not None and args.limit <= 0:
+        raise CliError("--limit must be positive", EXIT_USAGE)
+
     deadline = time.monotonic() + args.duration if args.duration is not None else None
+    lines = cli.client.stream("/events", timeout=args.duration)
     count = 0
-    for item in _iter_events(cli.client.stream("/events"), deadline=deadline):
+    for item in _iter_events(lines, deadline=deadline):
         if args.type and not str(item["type"]).startswith(args.type):
             continue
         if cli.json:
