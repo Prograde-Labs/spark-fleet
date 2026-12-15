@@ -199,3 +199,28 @@ def test_import_apply_validates_source_before_confirmation(tmp_path):
     with pytest.raises(CliError, match="invalid --source") as excinfo:
         args.func(cli, args)
     assert excinfo.value.exit_code == EXIT_USAGE
+
+
+@pytest.mark.parametrize("duration", ["0", "-1", "nan", "inf"])
+def test_events_reject_invalid_duration(tmp_path, duration):
+    cli = make_cli(lambda request: pytest.fail("unexpected request"), tmp_path)
+    args = build_parser().parse_args(["events", "--duration", duration])
+    with pytest.raises(CliError) as exc:
+        args.func(cli, args)
+    assert exc.value.exit_code == EXIT_USAGE
+
+
+def test_events_deadline_survives_keepalive(tmp_path):
+    import time
+
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b": keepalive\n"
+            time.sleep(0.5)
+            yield b"\n"
+
+    cli = make_cli(lambda request: httpx.Response(200, stream=SlowStream()), tmp_path)
+    args = build_parser().parse_args(["events", "--duration", "0.1"])
+    start = time.monotonic()
+    assert args.func(cli, args) == 0
+    assert time.monotonic() - start < 0.4

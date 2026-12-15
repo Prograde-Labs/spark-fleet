@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
+import queue
+import threading
 import time
 
 from spark_fleet.cli.output import EXIT_OK, EXIT_USAGE, CliError
@@ -47,9 +50,13 @@ def _iter_events(lines, *, deadline=None):
 def stream_events(cli, args) -> int:
     if args.limit is not None and args.limit <= 0:
         raise CliError("--limit must be positive", EXIT_USAGE)
+    if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+        raise CliError("--duration must be positive and finite", EXIT_USAGE)
 
     deadline = time.monotonic() + args.duration if args.duration is not None else None
     lines = cli.client.stream("/events", timeout=args.duration)
+    if deadline is not None:
+        lines = _deadline_lines(lines, deadline)
     count = 0
     for item in _iter_events(lines, deadline=deadline):
         if args.type and not str(item["type"]).startswith(args.type):
@@ -63,3 +70,38 @@ def stream_events(cli, args) -> int:
         if args.limit is not None and count >= args.limit:
             break
     return EXIT_OK
+
+
+def _deadline_lines(lines, deadline):
+    items = queue.Queue()
+    stop = threading.Event()
+    end = object()
+
+    def produce():
+        try:
+            for line in lines:
+                if stop.is_set():
+                    break
+                items.put((line, None))
+        except Exception as exc:
+            items.put((end, exc))
+        finally:
+            items.put((end, None))
+
+    threading.Thread(target=produce, daemon=True).start()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                line, error = items.get(timeout=remaining)
+            except queue.Empty:
+                return
+            if error is not None:
+                raise error
+            if line is end:
+                return
+            yield line
+    finally:
+        stop.set()

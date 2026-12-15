@@ -64,8 +64,11 @@ keyed by controller URL. The CLI does not cache passwords. A successful
   `status` puts `{"error": ...}` in `gateway` (or prints the error in text
   mode) and exits 0 if the rest of the snapshot succeeded. Gateway
   authentication and network failures still exit 4 and 3, respectively.
+  `doctor` and `models download --wait` also emit CLI-defined JSON aggregates.
   `doctor` combines the controller health, configuration, and session
   responses with local configuration and session information.
+- `nodes show --json` prints the full `/api/nodes` response; the requested
+  node is filtered only in text mode.
 - With `--json`, `nodes logs --follow` and `deployments logs --follow` emit
   NDJSON objects of the form `{"line": ...}`. `events` emits
   `{"type": ..., "data": ..., "ts": ...}`, where `ts` is the receive time
@@ -149,6 +152,8 @@ Notes:
   (for example, `spark-fleet --yes import apply --source x=http://old`) or
   set `yes = true` in the config. After confirmation, `import apply` sends
   `confirm: true` to the controller. Job cancellation commands do not prompt.
+  In particular, `import apply` prompts on a TTY in text mode and requires
+  `--yes` (or the configured equivalent) otherwise.
 - `events --type` matches an event type prefix. `--limit` must be positive
   and counts matching events. `--duration` sets a stream deadline in seconds
   and bounds idle reads.
