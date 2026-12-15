@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 import pytest
-from cli_support import make_cli
+from cli_support import make_cli, make_settings
 
+from spark_fleet.cli.config import CachedSession, read_session, write_session
 from spark_fleet.cli.main import build_parser, main
-from spark_fleet.cli.output import EXIT_USAGE
+from spark_fleet.cli.output import EXIT_AUTH, EXIT_NETWORK, EXIT_USAGE, CliError
 
 
 def test_parser_accepts_status_and_auth():
@@ -74,12 +76,81 @@ def test_status_survives_gateway_error(tmp_path, capsys):
     assert data["gateway"] == {"error": "loading"}
 
 
+def test_status_text_reports_gateway_error(tmp_path, capsys):
+    def handler(request):
+        path = request.url.path
+        if path == "/v1/models":
+            return httpx.Response(503, json={"detail": "loading"})
+        if path == "/api/config":
+            return httpx.Response(200, json={"authEnabled": False})
+        if path == "/api/nodes":
+            return httpx.Response(200, json={"nodes": []})
+        if path == "/api/deployments":
+            return httpx.Response(200, json={"deployments": []})
+        if path == "/api/jobs":
+            return httpx.Response(200, json={"jobs": []})
+        return httpx.Response(404)
+
+    cli = make_cli(handler, tmp_path)
+    args = build_parser().parse_args(["status"])
+
+    assert args.func(cli, args) == 0
+    assert "Gateway: error loading" in capsys.readouterr().out
+
+
+def test_status_propagates_gateway_auth_error(tmp_path):
+    def handler(request):
+        path = request.url.path
+        if path == "/v1/models":
+            return httpx.Response(401, json={"detail": "login required"})
+        if path == "/api/config":
+            return httpx.Response(200, json={"authEnabled": True})
+        if path == "/api/nodes":
+            return httpx.Response(200, json={"nodes": []})
+        if path == "/api/deployments":
+            return httpx.Response(200, json={"deployments": []})
+        if path == "/api/jobs":
+            return httpx.Response(200, json={"jobs": []})
+        return httpx.Response(404)
+
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    args = build_parser().parse_args(["--json", "status"])
+
+    with pytest.raises(CliError) as excinfo:
+        args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_AUTH
+
+
+def test_status_propagates_gateway_network_error(tmp_path):
+    def handler(request):
+        path = request.url.path
+        if path == "/v1/models":
+            raise httpx.ConnectError("boom", request=request)
+        if path == "/api/config":
+            return httpx.Response(200, json={"authEnabled": False})
+        if path == "/api/nodes":
+            return httpx.Response(200, json={"nodes": []})
+        if path == "/api/deployments":
+            return httpx.Response(200, json={"deployments": []})
+        if path == "/api/jobs":
+            return httpx.Response(200, json={"jobs": []})
+        return httpx.Response(404)
+
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    args = build_parser().parse_args(["--json", "status"])
+
+    with pytest.raises(CliError) as excinfo:
+        args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_NETWORK
+
+
 def test_login_requires_a_password(tmp_path):
     cli = make_cli(lambda request: httpx.Response(200, json={}), tmp_path)
     args = build_parser().parse_args(["login"])
 
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(CliError) as excinfo:
         args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_USAGE
     assert "password" in str(excinfo.value)
 
 
@@ -99,15 +170,33 @@ def test_login_posts_password_and_reports(tmp_path, capsys):
 
     assert args.func(cli, args) == 0
     assert seen["body"] == {"password": "pw"}
-    assert json.loads(capsys.readouterr().out) == {"authenticated": True}
+    # The controller payload is passed through unchanged, including ``csrf``.
+    assert json.loads(capsys.readouterr().out) == {"authenticated": True, "csrf": "csrf"}
 
 
 def test_logout_posts_and_clears(tmp_path, capsys):
+    settings = make_settings(tmp_path)
+    write_session(
+        settings.url,
+        CachedSession(cookie="cookie", csrf="csrf", expires_at=time.time() + 60),
+        settings.session_file,
+    )
+
     def handler(request):
         assert request.method == "POST"
         return httpx.Response(200, json={"authenticated": False})
 
-    cli = make_cli(handler, tmp_path)
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    assert cli.client.auth_mode == "session"
+    args = build_parser().parse_args(["--json", "logout"])
+
+    assert args.func(cli, args) == 0
+    assert json.loads(capsys.readouterr().out) == {"authenticated": False}
+    assert read_session(settings.url, settings.session_file) is None
+
+
+def test_logout_text_mode_prints_logged_out(tmp_path, capsys):
+    cli = make_cli(lambda request: httpx.Response(200, json={"authenticated": False}), tmp_path)
     args = build_parser().parse_args(["logout"])
 
     assert args.func(cli, args) == 0

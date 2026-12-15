@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from spark_fleet.cli.output import CliError
+from spark_fleet.cli.output import EXIT_ERROR, CliError
 
 
 def register(subparsers) -> None:
@@ -20,6 +20,10 @@ def handle(cli, args) -> int:
     try:
         gateway = cli.client.request("GET", "/v1/models")
     except CliError as exc:
+        # A gateway that is still loading must not fail the whole snapshot, but
+        # auth and network failures are real problems the caller has to see.
+        if exc.exit_code != EXIT_ERROR:
+            raise
         gateway = {"error": str(exc)}
 
     data = {
@@ -52,3 +56,6 @@ def _render(data: dict[str, Any]) -> None:
     active = [job for job in data["jobs"] if job.get("status") in ("pending", "running")]
     failed = [job for job in data["jobs"] if job.get("status") == "failed"]
     print(f"Jobs: {len(active)} active, {len(failed)} failed")
+    gateway = data["gateway"]
+    if isinstance(gateway, dict) and "error" in gateway:
+        print(f"Gateway: error {gateway['error']}")

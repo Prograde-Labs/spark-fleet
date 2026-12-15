@@ -20,13 +20,13 @@ def register(subparsers) -> None:
 def login(cli, args) -> int:
     if not cli.settings.password:
         raise CliError("--password or SPARK_FLEET_UI_PASSWORD is required", EXIT_USAGE)
-    cli.client.login(cli.settings.password)
-    return cli.output({"authenticated": True}, lambda data: print("logged in"))
+    payload = cli.client.login(cli.settings.password)
+    return cli.output(payload, lambda data: print("logged in"))
 
 
 def logout(cli, args) -> int:
-    cli.client.logout()
-    return cli.output({"authenticated": False}, lambda data: print("logged out"))
+    payload = cli.client.logout()
+    return cli.output(payload, lambda data: print("logged out"))
 
 
 def doctor(cli, args) -> int:

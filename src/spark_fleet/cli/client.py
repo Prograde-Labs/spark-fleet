@@ -231,7 +231,8 @@ class ControllerClient:
         finally:
             response.close()
 
-    def login(self, password: str) -> None:
+    def login(self, password: str) -> dict[str, Any]:
+        """Log in, cache the session, and return the controller's payload."""
         try:
             response = self._client.post(
                 "/api/login",
@@ -281,10 +282,14 @@ class ControllerClient:
         )
         self._mode = "bearer" if self.settings.token else "session"
         write_session(self.settings.url, self._session, self.settings.session_file)
+        return payload
 
-    def logout(self) -> None:
-        self.request("POST", "/api/logout")
+    def logout(self) -> Any:
+        """Log out, clear the cached session, and return the controller's payload."""
+        payload = self.request("POST", "/api/logout")
         self._clear_session()
+        # A controller answering 204 has no payload; keep the CLI output stable.
+        return {"authenticated": False} if payload is None else payload
 
     def wait_job(
         self,
