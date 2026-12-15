@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from spark_fleet.cli.commands import auth, nodes, status
+from spark_fleet.cli.commands import auth, nodes, recipes, status
 
-MODULES = (status, auth, nodes)
+MODULES = (status, auth, nodes, recipes)
 
 
 def register(subparsers) -> None:
