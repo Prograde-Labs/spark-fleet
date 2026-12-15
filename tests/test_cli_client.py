@@ -338,6 +338,7 @@ def test_login_sends_bearer_header(tmp_path):
 
     assert seen["path"] == "/api/login"
     assert seen["auth"] == "Bearer tok"
+    assert client.auth_mode == "bearer"
 
 
 def test_stream_disconnect_maps_to_network_error(tmp_path):
@@ -414,17 +415,15 @@ def test_malformed_agent_job_payload_exits_with_controller_error(tmp_path):
     assert excinfo.value.exit_code == EXIT_ERROR
 
 
-def test_non_list_events_are_treated_as_empty(tmp_path):
+def test_non_list_events_exit_with_controller_error(tmp_path):
     def handler(request):
         return httpx.Response(200, json={"job": {"status": "succeeded"}, "events": {"id": 1}})
 
     client = ControllerClient(make_settings(tmp_path), transport=httpx.MockTransport(handler))
-    events = []
 
-    job = client.wait_job("job-1", on_event=events.append)
-
-    assert job["status"] == "succeeded"
-    assert events == []
+    with pytest.raises(CliError) as excinfo:
+        client.wait_job("job-1", on_event=lambda event: None)
+    assert excinfo.value.exit_code == EXIT_ERROR
 
 
 def test_wait_model_job_returns_terminal_snapshot(tmp_path):
@@ -498,3 +497,140 @@ def test_wait_timeout_does_not_overshoot(tmp_path):
 
     assert excinfo.value.exit_code == EXIT_JOB
     assert sleeps == [1.0]
+
+
+def test_rejected_direct_login_clears_cached_session(tmp_path):
+    settings = make_settings(tmp_path, password="pw")
+    write_session(
+        settings.url,
+        CachedSession(cookie="cookie", csrf="csrf", expires_at=time.time() + 60),
+        settings.session_file,
+    )
+
+    def handler(request):
+        return httpx.Response(401, json={"detail": "invalid credentials"})
+
+    client = ControllerClient(settings, transport=httpx.MockTransport(handler))
+
+    with pytest.raises(CliError) as excinfo:
+        client.login("pw")
+    assert excinfo.value.exit_code == EXIT_AUTH
+    assert client.auth_mode == "open"
+    assert read_session(settings.url, settings.session_file) is None
+
+
+def test_clear_session_drops_httpx_cookie_jar(tmp_path):
+    settings = make_settings(tmp_path, password="pw")
+    cookies = []
+    logins = {"calls": 0}
+
+    def handler(request):
+        if request.url.path == "/api/login":
+            logins["calls"] += 1
+            if logins["calls"] == 1:
+                return httpx.Response(
+                    200,
+                    json={"csrf": "csrf"},
+                    headers={"set-cookie": "spark_fleet_session=jar-cookie; Path=/; HttpOnly"},
+                )
+            return httpx.Response(403, json={"detail": "login refused"})
+        cookies.append(request.headers.get("cookie"))
+        return httpx.Response(401, json={"detail": "login required"})
+
+    client = ControllerClient(settings, transport=httpx.MockTransport(handler))
+
+    with pytest.raises(CliError) as excinfo:
+        client.request("GET", "/api/nodes")
+    assert excinfo.value.exit_code == EXIT_AUTH
+
+    # The cookie httpx stored from the successful login must not be replayed
+    # once the retried 401 cleared the session.
+    with pytest.raises(CliError):
+        client.request("GET", "/api/nodes")
+
+    assert cookies[0] is None
+    assert cookies[1] == "spark_fleet_session=jar-cookie"
+    assert cookies[2] is None
+
+
+def test_stream_bearer_unauthorized_clears_cached_session(tmp_path):
+    settings = make_settings(tmp_path, token="bad")
+    write_session(
+        settings.url,
+        CachedSession(cookie="cookie", csrf="csrf", expires_at=time.time() + 60),
+        settings.session_file,
+    )
+
+    def handler(request):
+        return httpx.Response(401, json={"detail": "invalid bearer token"})
+
+    client = ControllerClient(settings, transport=httpx.MockTransport(handler))
+
+    with pytest.raises(CliError) as excinfo:
+        list(client.stream("/api/nodes/spark-01/logs"))
+    assert excinfo.value.exit_code == EXIT_AUTH
+    assert client.auth_mode == "bearer"
+    assert read_session(settings.url, settings.session_file) is None
+
+
+def test_stream_auth_body_disconnect_clears_session_and_maps_to_network_error(tmp_path):
+    settings = make_settings(tmp_path)
+    write_session(
+        settings.url,
+        CachedSession(cookie="cookie", csrf="csrf", expires_at=time.time() + 60),
+        settings.session_file,
+    )
+
+    class Disconnecting(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("connection reset")
+
+    def handler(request):
+        return httpx.Response(401, stream=Disconnecting())
+
+    client = ControllerClient(settings, transport=httpx.MockTransport(handler))
+
+    with pytest.raises(CliError) as excinfo:
+        list(client.stream("/api/nodes/spark-01/logs"))
+    assert excinfo.value.exit_code == EXIT_NETWORK
+    assert read_session(settings.url, settings.session_file) is None
+
+
+def test_request_body_disconnect_maps_to_network_error(tmp_path):
+    class Disconnecting(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("connection reset")
+
+    def handler(request):
+        return httpx.Response(400, stream=Disconnecting())
+
+    client = ControllerClient(make_settings(tmp_path), transport=httpx.MockTransport(handler))
+
+    with pytest.raises(CliError) as excinfo:
+        client.request("GET", "/api/nodes")
+    assert excinfo.value.exit_code == EXIT_NETWORK
+
+
+def test_wait_timeout_does_not_start_request_after_deadline(tmp_path):
+    clock = {"now": 0.0}
+    requests = []
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    def handler(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"job": {"status": "running"}, "events": []})
+
+    client = ControllerClient(
+        make_settings(tmp_path, wait_timeout=0.5),
+        transport=httpx.MockTransport(handler),
+        sleep=sleep,
+        clock=lambda: clock["now"],
+    )
+
+    with pytest.raises(CliError) as excinfo:
+        client.wait_job("job-1", on_event=lambda event: None, timeout=0.5)
+
+    assert excinfo.value.exit_code == EXIT_JOB
+    assert len(requests) == 1
