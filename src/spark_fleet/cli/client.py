@@ -339,6 +339,7 @@ class ControllerClient:
         *,
         on_state: Callable[[dict[str, Any]], None],
         timeout: float | None = None,
+        include_response: bool = False,
     ) -> dict[str, Any]:
         timeout = self.settings.wait_timeout if timeout is None else timeout
         deadline = None if not timeout else self._clock() + timeout
@@ -360,7 +361,7 @@ class ControllerClient:
                 raise CliError(f"agent job {job_id} response is malformed", EXIT_ERROR)
             on_state(job)
             if state in _TERMINAL_STATES:
-                return job
+                return payload if include_response else job
 
     def wait_model_job(
         self,

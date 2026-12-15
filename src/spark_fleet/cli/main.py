@@ -45,8 +45,25 @@ class Cli:
         )
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, argv_after_separator: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._argv_after_separator = argv_after_separator
+
+    def parse_known_args(self, args=None, namespace=None):
+        if not self._argv_after_separator:
+            return super().parse_known_args(args, namespace)
+
+        # Parse only CLI options and positionals before --; preserve the job argv verbatim.
+        args = list(sys.argv[1:] if args is None else args)
+        end = args.index("--") if "--" in args else len(args)
+        parsed, unknown = super().parse_known_args(args[:end], namespace)
+        parsed.argv = args[end + 1 :]
+        return parsed, unknown
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="spark-fleet", description="Manage a spark-fleet controller."
     )
     parser.add_argument("--url", default=None, help="controller base URL")
