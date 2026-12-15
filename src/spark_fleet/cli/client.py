@@ -285,11 +285,15 @@ class ControllerClient:
         return payload
 
     def logout(self) -> Any:
-        """Log out, clear the cached session, and return the controller's payload."""
+        """Log out, clear the cached session, and return the controller's payload.
+
+        The payload is returned unchanged — including ``None`` for a bodyless
+        (204) response — so ``--json`` stays a true pass-through. Callers that
+        only want to report success use their render lambda, which ignores it.
+        """
         payload = self.request("POST", "/api/logout")
         self._clear_session()
-        # A controller answering 204 has no payload; keep the CLI output stable.
-        return {"authenticated": False} if payload is None else payload
+        return payload
 
     def wait_job(
         self,

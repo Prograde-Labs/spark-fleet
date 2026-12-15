@@ -184,15 +184,33 @@ def test_logout_posts_and_clears(tmp_path, capsys):
 
     def handler(request):
         assert request.method == "POST"
-        return httpx.Response(200, json={"authenticated": False})
+        return httpx.Response(200, json={"authenticated": False, "detail": "bye"})
 
     cli = make_cli(handler, tmp_path, json_mode=True)
     assert cli.client.auth_mode == "session"
     args = build_parser().parse_args(["--json", "logout"])
 
     assert args.func(cli, args) == 0
-    assert json.loads(capsys.readouterr().out) == {"authenticated": False}
+    # The controller's logout payload is passed through unchanged.
+    assert json.loads(capsys.readouterr().out) == {
+        "authenticated": False,
+        "detail": "bye",
+    }
     assert read_session(settings.url, settings.session_file) is None
+
+
+def test_logout_bodyless_payload_is_passed_through(tmp_path, capsys):
+    def handler(request):
+        assert request.method == "POST"
+        return httpx.Response(204)
+
+    cli = make_cli(handler, tmp_path, json_mode=True)
+    args = build_parser().parse_args(["--json", "logout"])
+
+    assert args.func(cli, args) == 0
+    # A 204 has no payload, so JSON output is ``null`` rather than a fabricated body.
+    assert json.loads(capsys.readouterr().out) is None
+    assert read_session(cli.settings.url, cli.settings.session_file) is None
 
 
 def test_logout_text_mode_prints_logged_out(tmp_path, capsys):
