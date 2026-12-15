@@ -9,7 +9,6 @@ labels for ownership, and is force-removed by name when cancelled or timed out.
 
 from __future__ import annotations
 
-import re
 import subprocess
 import threading
 from collections import deque
@@ -18,13 +17,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from spark_fleet.agent import docker_ops
-from spark_fleet.shared.render import LABEL_DEPLOYMENT, LABEL_RECIPE, LABEL_ROLE
+from spark_fleet.shared import job_validation
 
-JOB_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-IMAGE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
-LABEL_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-ENV_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
-_REQUIRED_LABELS = (LABEL_DEPLOYMENT, LABEL_RECIPE, LABEL_ROLE)
 _CONTAINER_PREFIX = "spark-fleet-job-"
 _CANCEL_GRACE_SECONDS = 5.0
 _MAX_LOG_CHARS = 1_000_000
@@ -279,55 +273,19 @@ class JobManager:
         return result
 
 
-def _validate_name(name: str) -> None:
-    if not isinstance(name, str) or not JOB_NAME_PATTERN.fullmatch(name):
-        raise JobError(f"invalid job name: {name!r}")
+def _validation_wrapper(validator):
+    def validate(*args):
+        try:
+            validator(*args)
+        except ValueError as exc:
+            raise JobError(str(exc)) from exc
+
+    return validate
 
 
-def _validate_image(image: str) -> None:
-    if not isinstance(image, str) or not IMAGE_PATTERN.fullmatch(image):
-        raise JobError(f"invalid image reference: {image!r}")
-
-
-def _validate_command(command: Sequence[str]) -> None:
-    if isinstance(command, str) or not isinstance(command, Sequence) or not command:
-        raise JobError("command must be a non-empty sequence of arguments")
-    for argument in command:
-        if not isinstance(argument, str) or not argument:
-            raise JobError(f"invalid command argument: {argument!r}")
-        if any(character in argument for character in ("\x00", "\n", "\r")):
-            raise JobError(f"invalid command argument: {argument!r}")
-
-
-def _validate_labels(labels: Mapping[str, str]) -> None:
-    if not isinstance(labels, Mapping):
-        raise JobError("labels must be a mapping")
-    for key, value in labels.items():
-        if not isinstance(key, str) or not LABEL_KEY_PATTERN.fullmatch(key):
-            raise JobError(f"invalid label key: {key!r}")
-        if (
-            not isinstance(value, str)
-            or not value
-            or any(character in value for character in ("\x00", "\n", "\r"))
-        ):
-            raise JobError(f"invalid label value for {key}: {value!r}")
-    missing = [label for label in _REQUIRED_LABELS if label not in labels]
-    if missing:
-        raise JobError(f"missing fleet labels: {', '.join(missing)}")
-
-
-def _validate_volume(volume: str) -> None:
-    if (
-        not isinstance(volume, str)
-        or not volume
-        or any(character.isspace() for character in volume)
-        or "\x00" in volume
-    ):
-        raise JobError(f"invalid volume mount: {volume!r}")
-
-
-def _validate_environment(key: str, value: str) -> None:
-    if not isinstance(key, str) or not ENV_KEY_PATTERN.fullmatch(key):
-        raise JobError(f"invalid environment key: {key!r}")
-    if not isinstance(value, str) or any(character in value for character in ("\x00", "\n", "\r")):
-        raise JobError(f"invalid environment value for {key}: {value!r}")
+_validate_name = _validation_wrapper(job_validation.validate_name)
+_validate_image = _validation_wrapper(job_validation.validate_image)
+_validate_command = _validation_wrapper(job_validation.validate_command)
+_validate_labels = _validation_wrapper(job_validation.validate_labels)
+_validate_volume = _validation_wrapper(job_validation.validate_volume)
+_validate_environment = _validation_wrapper(job_validation.validate_environment)

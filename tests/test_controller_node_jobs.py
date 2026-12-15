@@ -71,9 +71,7 @@ def make_client(tmp_path):
         deployments=SimpleNamespace(),
         gateway=FleetGateway(
             db,
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json={"data": []})
-            ),
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []})),
         ),
         metrics_store=MetricsStore(db),
         runner=FakeRunner(),
@@ -194,3 +192,21 @@ def test_cancel_proxies(tmp_path):
 
     assert response.status_code == 200
     assert response.json() == {"node_id": "spark-01", "cancelled": True}
+
+
+def test_invalid_job_fields_rejected_before_agent(tmp_path):
+    client = make_client(tmp_path)
+    for change in (
+        {"name": "../bad"},
+        {"labels": {"x": ""}},
+        {"labels": {"bad/key": "v"}},
+        {"command": [""]},
+        {"image": "bad image"},
+        {"environment": {"bad-key": "x"}},
+    ):
+        body = {"name": "good", "image": "alpine", "command": ["echo"]} | change
+        before = len(STATE.get("instances", []))
+        assert client.post("/api/nodes/spark-01/jobs", json=body).status_code == 400
+        assert len(STATE.get("instances", [])) == before
+    for body in ([], "bad", None):
+        assert client.post("/api/nodes/spark-01/jobs", json=body).status_code == 400

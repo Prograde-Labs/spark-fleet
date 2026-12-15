@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from spark_fleet.controller.agent_client import AgentClient, AgentError
@@ -25,6 +25,7 @@ from spark_fleet.controller.importer import (
 )
 from spark_fleet.controller.metrics import MetricsStore
 from spark_fleet.controller.nodes import NodeError, NodeRegistry, NodeStatus
+from spark_fleet.shared import job_validation
 from spark_fleet.shared.db import Database
 from spark_fleet.shared.events import EventBus
 from spark_fleet.shared.jobs import JobRunner
@@ -286,7 +287,7 @@ def build_app(
     # Agent one-shot jobs --------------------------------------------------
 
     @app.post("/api/nodes/{node_id}/jobs", dependencies=[Depends(mutation_dep)])
-    async def start_node_job(node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def start_node_job(node_id: str, body: Any = Body(None)) -> dict[str, Any]:
         payload = _job_body(body)
         try:
             node = registry.require(node_id)
@@ -977,7 +978,9 @@ def _job_labels(labels: Any) -> dict[str, str]:
     return merged
 
 
-def _job_body(body: Mapping[str, Any]) -> dict[str, Any]:
+def _job_body(body: Any) -> dict[str, Any]:
+    if not isinstance(body, Mapping):
+        raise HTTPException(status_code=400, detail="body must be a mapping")
     name = body.get("name")
     image = body.get("image")
     command = body.get("command")
@@ -1000,11 +1003,23 @@ def _job_body(body: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in environment.items()
     ):
         raise HTTPException(status_code=400, detail="environment must be a string mapping")
+    labels = _job_labels(body.get("labels"))
+    try:
+        job_validation.validate_name(name)
+        job_validation.validate_image(image)
+        job_validation.validate_command(command)
+        job_validation.validate_labels(labels)
+        for volume in volumes:
+            job_validation.validate_volume(volume)
+        for key, value in environment.items():
+            job_validation.validate_environment(key, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "name": name,
         "image": image,
         "command": command,
-        "labels": _job_labels(body.get("labels")),
+        "labels": labels,
         "volumes": volumes,
         "environment": dict(environment),
     }
