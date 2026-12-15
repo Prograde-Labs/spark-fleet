@@ -38,7 +38,14 @@ from spark_fleet.shared.recipe import (
     recipe_to_yaml,
     validate_against_nodes,
 )
-from spark_fleet.shared.render import NodeAddress, RenderError, render_deployment
+from spark_fleet.shared.render import (
+    LABEL_DEPLOYMENT,
+    LABEL_RECIPE,
+    LABEL_ROLE,
+    NodeAddress,
+    RenderError,
+    render_deployment,
+)
 from spark_fleet.shared.security import (
     SESSION_COOKIE_NAME,
     AuthError,
@@ -275,6 +282,72 @@ def build_app(
                 await client.aclose()
 
         return StreamingResponse(stream(), media_type="text/plain")
+
+    # Agent one-shot jobs --------------------------------------------------
+
+    @app.post("/api/nodes/{node_id}/jobs", dependencies=[Depends(mutation_dep)])
+    async def start_node_job(node_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        payload = _job_body(body)
+        try:
+            node = registry.require(node_id)
+        except NodeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        client = client_factory(node.agent_url, agent_token)
+        try:
+            job_id = await client.start_job(**payload)
+        except AgentError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+        return {"node_id": node.id, "job_id": job_id}
+
+    @app.get("/api/nodes/{node_id}/jobs", dependencies=[Depends(session_dep)])
+    async def list_node_jobs(node_id: str) -> dict[str, Any]:
+        try:
+            node = registry.require(node_id)
+        except NodeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        client = client_factory(node.agent_url, agent_token)
+        try:
+            jobs = await client.list_jobs()
+        except AgentError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+        return {"node_id": node.id, "jobs": jobs}
+
+    @app.get("/api/nodes/{node_id}/jobs/{job_id}", dependencies=[Depends(session_dep)])
+    async def node_job_status(node_id: str, job_id: str) -> dict[str, Any]:
+        try:
+            node = registry.require(node_id)
+        except NodeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        client = client_factory(node.agent_url, agent_token)
+        try:
+            job = await client.job_status(job_id)
+        except AgentError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+        return {"node_id": node.id, "job": job}
+
+    @app.post(
+        "/api/nodes/{node_id}/jobs/{job_id}/cancel",
+        dependencies=[Depends(mutation_dep)],
+    )
+    async def cancel_node_job(node_id: str, job_id: str) -> dict[str, Any]:
+        try:
+            node = registry.require(node_id)
+        except NodeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        client = client_factory(node.agent_url, agent_token)
+        try:
+            cancelled = await client.cancel_job(job_id)
+        except AgentError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+        return {"node_id": node.id, "cancelled": cancelled}
 
     # Recipes --------------------------------------------------------------
 
@@ -882,6 +955,59 @@ def _role_and_node(
 
 def _node_dict(node) -> dict[str, Any]:
     return asdict(node)
+
+
+_AGENT_JOB_DEFAULT_LABELS = {
+    LABEL_DEPLOYMENT: "cli",
+    LABEL_RECIPE: "cli",
+    LABEL_ROLE: "cli",
+}
+
+
+def _job_labels(labels: Any) -> dict[str, str]:
+    merged = dict(_AGENT_JOB_DEFAULT_LABELS)
+    if labels is None:
+        return merged
+    if not isinstance(labels, Mapping):
+        raise HTTPException(status_code=400, detail="labels must be a mapping")
+    for key, value in labels.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise HTTPException(status_code=400, detail="labels must be string pairs")
+        merged[key] = value
+    return merged
+
+
+def _job_body(body: Mapping[str, Any]) -> dict[str, Any]:
+    name = body.get("name")
+    image = body.get("image")
+    command = body.get("command")
+    volumes = body.get("volumes", [])
+    environment = body.get("environment", {})
+    if not isinstance(name, str) or not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    if not isinstance(image, str) or not image:
+        raise HTTPException(status_code=400, detail="image is required")
+    if (
+        not isinstance(command, list)
+        or not command
+        or any(not isinstance(item, str) for item in command)
+    ):
+        raise HTTPException(status_code=400, detail="command must be a non-empty list of strings")
+    if not isinstance(volumes, list) or any(not isinstance(item, str) for item in volumes):
+        raise HTTPException(status_code=400, detail="volumes must be a list of strings")
+    if not isinstance(environment, Mapping) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in environment.items()
+    ):
+        raise HTTPException(status_code=400, detail="environment must be a string mapping")
+    return {
+        "name": name,
+        "image": image,
+        "command": command,
+        "labels": _job_labels(body.get("labels")),
+        "volumes": volumes,
+        "environment": dict(environment),
+    }
 
 
 def _node_status_dict(status: NodeStatus) -> dict[str, Any]:
