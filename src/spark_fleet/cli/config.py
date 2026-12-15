@@ -136,9 +136,17 @@ def load_settings(
     args: argparse.Namespace, environ: Mapping[str, str] | None = None
 ) -> Settings:
     environ = os.environ if environ is None else environ
-    raw_config = getattr(args, "config", None) or environ.get("SPARK_FLEET_CONFIG")
-    explicit_config = bool(raw_config)
-    config_path = Path(raw_config).expanduser() if explicit_config else default_config_path(environ)
+    raw_config = getattr(args, "config", None)
+    if raw_config is None:
+        raw_config = environ.get("SPARK_FLEET_CONFIG")
+    if raw_config is None:
+        config_path = default_config_path(environ)
+        explicit_config = False
+    else:
+        if not isinstance(raw_config, str) or not raw_config.strip():
+            raise ConfigError("config path must not be empty")
+        config_path = Path(raw_config).expanduser()
+        explicit_config = True
     data = _load_toml(config_path, required=explicit_config)
 
     def pick(flag: str, env_name: str | None, key: str) -> Any:

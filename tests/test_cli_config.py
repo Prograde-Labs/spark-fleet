@@ -236,3 +236,21 @@ def test_concurrent_writes_keep_every_session(tmp_path):
             cookie=f"cookie-{index}", csrf=f"csrf-{index}", expires_at=expires_at
         )
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_empty_explicit_config_flag_is_rejected():
+    with pytest.raises(ConfigError, match="config path must not be empty"):
+        load_settings(_args(config=""), environ={})
+
+
+def test_empty_explicit_config_env_is_rejected():
+    with pytest.raises(ConfigError, match="config path must not be empty"):
+        load_settings(_args(config=None), environ={"SPARK_FLEET_CONFIG": ""})
+
+
+def test_empty_config_flag_does_not_fall_through_to_environment(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('url = "http://from-if-we-fell-through"\n', encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="config path must not be empty"):
+        load_settings(_args(config=""), environ={"SPARK_FLEET_CONFIG": str(config)})
