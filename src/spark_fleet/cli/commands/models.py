@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import re
 import sys
 
 from spark_fleet.cli.client import encode_path, encode_segment
 from spark_fleet.cli.output import (
     EXIT_JOB,
     EXIT_OK,
+    EXIT_USAGE,
     CliError,
     print_fields,
     print_json,
     print_table,
 )
+from spark_fleet.shared.recipe import REPO_PATTERN
 
 
 def register(subparsers) -> None:
@@ -135,6 +138,8 @@ def download_model(cli, args) -> int:
 
 
 def remove_model(cli, args) -> int:
+    if not re.fullmatch(REPO_PATTERN, args.repo):
+        raise CliError("invalid model repository", EXIT_USAGE)
     if not cli.confirm(f"Remove model {args.repo} from node {args.node}"):
         return EXIT_OK
     params = {"node_id": args.node, "confirm": "true"}

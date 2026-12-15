@@ -17,7 +17,14 @@ from spark_fleet.cli.config import (
     read_session,
     write_session,
 )
-from spark_fleet.cli.output import EXIT_AUTH, EXIT_ERROR, EXIT_JOB, EXIT_NETWORK, CliError
+from spark_fleet.cli.output import (
+    EXIT_AUTH,
+    EXIT_ERROR,
+    EXIT_JOB,
+    EXIT_NETWORK,
+    EXIT_USAGE,
+    CliError,
+)
 from spark_fleet.shared.security import (
     CSRF_HEADER_NAME,
     DEFAULT_SESSION_TTL_SECONDS,
@@ -35,7 +42,10 @@ def encode_segment(value: object) -> str:
 
 
 def encode_path(value: object) -> str:
-    return "/".join(encode_segment(part) for part in str(value).split("/"))
+    parts = str(value).split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise CliError("invalid path segment", EXIT_USAGE)
+    return "/".join(encode_segment(part) for part in parts)
 
 
 def _detail(response: httpx.Response) -> str:
@@ -103,7 +113,10 @@ class ControllerClient:
         # will keep sending ``Authorization`` and the mode must stay truthful.
         self._mode = "bearer" if self.settings.token else "open"
         self._client.cookies.clear()
-        delete_session(self.settings.url, self.settings.session_file)
+        try:
+            delete_session(self.settings.url, self.settings.session_file)
+        except OSError:
+            pass
 
     def _response_detail(
         self, method: str, path: str, response: httpx.Response, fallback: str
@@ -115,8 +128,10 @@ class ControllerClient:
         except httpx.HTTPError as exc:
             raise CliError(f"{method} {path} failed: {exc}", EXIT_NETWORK) from exc
 
-    def _headers(self, method: str) -> dict[str, str]:
+    def _headers(self, path: str, method: str) -> dict[str, str]:
         headers: dict[str, str] = {}
+        if path not in ("/events", "/api") and not path.startswith("/api/"):
+            return headers
         if self.settings.token:
             headers["Authorization"] = f"Bearer {self.settings.token}"
         elif self._session is not None:
@@ -132,8 +147,9 @@ class ControllerClient:
         *,
         params: Mapping[str, Any] | None = None,
         json: Any = None,
+        timeout: float | None = None,
     ) -> Any:
-        return self._send(method, path, params=params, json=json, retry=True)
+        return self._send(method, path, params=params, json=json, retry=True, timeout=timeout)
 
     def _send(
         self,
@@ -143,10 +159,16 @@ class ControllerClient:
         params: Mapping[str, Any] | None,
         json: Any,
         retry: bool,
+        timeout: float | None,
     ) -> Any:
         try:
             response = self._client.request(
-                method, path, params=params, json=json, headers=self._headers(method)
+                method,
+                path,
+                params=params,
+                json=json,
+                headers=self._headers(path, method),
+                timeout=self._client.timeout if timeout is None else timeout,
             )
         except httpx.HTTPError as exc:
             raise CliError(f"{method} {path} failed: {exc}", EXIT_NETWORK) from exc
@@ -155,14 +177,11 @@ class ControllerClient:
             status = response.status_code
             self._clear_session()
             detail = self._response_detail(method, path, response, "authentication failed")
-            if (
-                status == 401
-                and retry
-                and not self.settings.token
-                and self.settings.password
-            ):
+            if status == 401 and retry and not self.settings.token and self.settings.password:
                 self.login(self.settings.password)
-                return self._send(method, path, params=params, json=json, retry=False)
+                return self._send(
+                    method, path, params=params, json=json, retry=False, timeout=timeout
+                )
             raise CliError(detail, EXIT_AUTH, status=status)
         if response.status_code >= 400:
             raise CliError(
@@ -206,7 +225,7 @@ class ControllerClient:
                 "GET",
                 path,
                 params=params,
-                headers=self._headers("GET"),
+                headers=self._headers(path, "GET"),
                 timeout=self._client.timeout if timeout is None else timeout,
             )
             response = self._client.send(request, stream=True)
@@ -219,12 +238,7 @@ class ControllerClient:
                 # disconnect while reading the error body must not preserve it.
                 self._clear_session()
                 detail = self._response_detail("GET", path, response, "authentication failed")
-                if (
-                    status == 401
-                    and retry
-                    and not self.settings.token
-                    and self.settings.password
-                ):
+                if status == 401 and retry and not self.settings.token and self.settings.password:
                     response.close()
                     self.login(self.settings.password)
                     yield from self._stream(path, params=params, timeout=timeout, retry=False)
@@ -255,7 +269,7 @@ class ControllerClient:
             response = self._client.post(
                 "/api/login",
                 json={"password": password},
-                headers=self._headers("POST"),
+                headers=self._headers("/api/login", "POST"),
             )
         except httpx.HTTPError as exc:
             raise CliError(f"POST /api/login failed: {exc}", EXIT_NETWORK) from exc
@@ -289,6 +303,7 @@ class ControllerClient:
             )
         csrf = payload.get("csrf")
         cookie = response.cookies.get(SESSION_COOKIE_NAME)
+        self._client.cookies.clear()
         if not isinstance(csrf, str) or not cookie:
             raise CliError("login response did not include a session", EXIT_ERROR)
         # The session cache is read by other processes, so its expiry must be
@@ -299,7 +314,10 @@ class ControllerClient:
             expires_at=time.time() + _session_ttl(response),
         )
         self._mode = "bearer" if self.settings.token else "session"
-        write_session(self.settings.url, self._session, self.settings.session_file)
+        try:
+            write_session(self.settings.url, self._session, self.settings.session_file)
+        except OSError as exc:
+            raise CliError(f"could not write session cache: {exc}", EXIT_USAGE) from exc
         return payload
 
     def logout(self) -> Any:
@@ -328,10 +346,12 @@ class ControllerClient:
         while True:
             if status is not None:
                 # Checked at the top of the loop so no request starts after the budget.
-                self._wait_for_next_poll(
-                    deadline, f"job {job_id} timed out in state {status!r}"
-                )
-            payload = self.request("GET", f"/api/jobs/{encode_segment(job_id)}")
+                self._wait_for_next_poll(deadline, f"job {job_id} timed out in state {status!r}")
+            payload = self._poll(
+                f"/api/jobs/{encode_segment(job_id)}",
+                deadline,
+                f"job {job_id} timed out in state {status!r}",
+            )
             job = payload.get("job") if isinstance(payload, dict) else None
             if not isinstance(job, dict):
                 raise CliError(f"job {job_id} response is malformed", EXIT_ERROR)
@@ -368,9 +388,10 @@ class ControllerClient:
                 self._wait_for_next_poll(
                     deadline, f"agent job {job_id} timed out in state {state!r}"
                 )
-            payload = self.request(
-                "GET",
+            payload = self._poll(
                 f"/api/nodes/{encode_segment(node_id)}/jobs/{encode_segment(job_id)}",
+                deadline,
+                f"agent job {job_id} timed out in state {state!r}",
             )
             job = payload.get("job") if isinstance(payload, dict) else None
             if not isinstance(job, dict):
@@ -398,9 +419,10 @@ class ControllerClient:
                 self._wait_for_next_poll(
                     deadline, f"model job {job_id} timed out in state {state!r}"
                 )
-            payload = self.request(
-                "GET",
+            payload = self._poll(
                 f"/api/models/jobs/{encode_segment(node_id)}/{encode_segment(job_id)}",
+                deadline,
+                f"model job {job_id} timed out in state {state!r}",
             )
             job = payload.get("job") if isinstance(payload, dict) else None
             if not isinstance(job, dict):
@@ -411,6 +433,20 @@ class ControllerClient:
             on_state(job)
             if state in _TERMINAL_STATES:
                 return job
+
+    def _poll(self, path: str, deadline: float | None, message: str) -> Any:
+        remaining = None if deadline is None else deadline - self._clock()
+        if remaining is not None and remaining <= 0:
+            raise CliError(message, EXIT_JOB)
+        try:
+            payload = self.request("GET", path, timeout=remaining)
+        except CliError as exc:
+            if exc.exit_code == EXIT_NETWORK and deadline is not None and self._clock() >= deadline:
+                raise CliError(message, EXIT_JOB) from exc
+            raise
+        if deadline is not None and self._clock() >= deadline:
+            raise CliError(message, EXIT_JOB)
+        return payload
 
     def _wait_for_next_poll(self, deadline: float | None, timeout_message: str) -> None:
         """Wait for the next poll, raising once ``deadline`` is exhausted.

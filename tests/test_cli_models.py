@@ -227,3 +227,14 @@ def test_models_jobs_list_show_cancel(tmp_path, capsys):
     args = build_parser().parse_args(["models", "jobs", "cancel", "spark-01", "job-1"])
     assert args.func(cli, args) == 0
     assert "cancelled" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("repo", ["../nodes/a", "a//b", "a/./b", "bad repo"])
+def test_remove_invalid_repo_never_requests(tmp_path, repo):
+    calls = []
+    cli = make_cli(lambda request: calls.append(request), tmp_path, yes=True)
+    args = build_parser().parse_args(["models", "remove", repo, "--node", "n"])
+    with pytest.raises(CliError) as exc:
+        args.func(cli, args)
+    assert exc.value.exit_code == EXIT_USAGE
+    assert calls == []

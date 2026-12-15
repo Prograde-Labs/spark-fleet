@@ -91,8 +91,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(exc), status=EXIT_USAGE, json_mode=bool(getattr(args, "json", False))
         )
         return EXIT_USAGE
+    except OSError as exc:
+        print_error(str(exc), status=EXIT_USAGE, json_mode=bool(getattr(args, "json", False)))
+        return EXIT_USAGE
 
-    client = ControllerClient(settings)
+    try:
+        client = ControllerClient(settings)
+    except OSError as exc:
+        print_error(str(exc), status=EXIT_USAGE, json_mode=settings.json)
+        return EXIT_USAGE
     cli = Cli(
         settings=settings,
         client=client,
@@ -105,6 +112,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CliError as exc:
         print_error(str(exc), status=exc.exit_code, json_mode=cli.json)
         return exc.exit_code
+    except OSError as exc:
+        print_error(str(exc), status=EXIT_USAGE, json_mode=cli.json)
+        return EXIT_USAGE
     finally:
         client.close()
 

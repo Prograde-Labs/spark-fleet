@@ -634,3 +634,115 @@ def test_wait_timeout_does_not_start_request_after_deadline(tmp_path):
 
     assert excinfo.value.exit_code == EXIT_JOB
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("path", ["a/../b", "a//b", "a/."])
+def test_encode_path_rejects_unsafe_segments(path):
+    with pytest.raises(CliError) as exc:
+        encode_path(path)
+    assert exc.value.exit_code == 2
+
+
+def test_credentials_are_scoped_to_management_routes(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen[request.url.path] = request.headers
+        return httpx.Response(200, json={})
+
+    client = ControllerClient(
+        make_settings(tmp_path, token="secret"), transport=httpx.MockTransport(handler)
+    )
+    for path in ("/health", "/v1/models", "/api/nodes"):
+        client.request("GET", path)
+    list(client.stream("/events"))
+    assert all(
+        "authorization" not in seen[p] and "cookie" not in seen[p]
+        for p in ("/health", "/v1/models")
+    )
+    assert all(seen[p]["authorization"] == "Bearer secret" for p in ("/api/nodes", "/events"))
+
+
+def test_cache_cleanup_does_not_mask_auth_failure(tmp_path, monkeypatch):
+    def fail(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr("spark_fleet.cli.client.delete_session", fail)
+    client = ControllerClient(
+        make_settings(tmp_path, token="bad"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(401)),
+    )
+    with pytest.raises(CliError) as exc:
+        client.request("GET", "/api/nodes")
+    assert exc.value.exit_code == EXIT_AUTH
+
+
+@pytest.mark.parametrize("family", ["controller", "agent", "model"])
+@pytest.mark.parametrize("network_error", [False, True])
+def test_poll_request_cannot_outlive_budget(tmp_path, family, network_error):
+    now = [0.0]
+
+    def handler(request):
+        assert request.extensions["timeout"]["read"] == 1
+        now[0] = 2.0
+        if network_error:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(
+            200, json={"job": {"status": "succeeded", "state": "succeeded"}, "events": []}
+        )
+
+    client = ControllerClient(
+        make_settings(tmp_path, wait_timeout=1),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: now[0],
+    )
+    with pytest.raises(CliError) as exc:
+        if family == "controller":
+            client.wait_job("j", on_event=lambda event: None)
+        elif family == "agent":
+            client.wait_agent_job("n", "j", on_state=lambda job: None)
+        else:
+            client.wait_model_job("n", "j", on_state=lambda job: None)
+    assert exc.value.exit_code == EXIT_JOB
+
+
+def test_login_cache_write_error_is_usage_error(tmp_path, monkeypatch):
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("spark_fleet.cli.client.write_session", fail)
+    client = ControllerClient(
+        make_settings(tmp_path),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={"csrf": "x"},
+                headers={"set-cookie": "spark_fleet_session=cookie; Path=/"},
+            )
+        ),
+    )
+    with pytest.raises(CliError, match="could not write session cache") as exc:
+        client.login("password")
+    assert exc.value.exit_code == 2
+
+
+def test_login_cookie_not_sent_to_public_routes(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen[request.url.path] = request.headers
+        if request.url.path == "/api/login":
+            return httpx.Response(
+                200,
+                json={"csrf": "x"},
+                headers={"set-cookie": "spark_fleet_session=cookie; Path=/"},
+            )
+        return httpx.Response(200, json={})
+
+    client = ControllerClient(make_settings(tmp_path), transport=httpx.MockTransport(handler))
+    client.login("password")
+    client.request("GET", "/health")
+    client.request("GET", "/v1/models")
+    client.request("POST", "/api/nodes")
+    assert all("cookie" not in seen[path] for path in ("/health", "/v1/models"))
+    assert seen["/api/nodes"]["x-csrf-token"] == "x"
