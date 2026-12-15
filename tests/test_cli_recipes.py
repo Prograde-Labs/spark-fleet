@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO, TextIOWrapper
 
 import httpx
 import pytest
@@ -127,6 +128,30 @@ def test_recipes_delete_requires_yes(tmp_path):
 
     with pytest.raises(CliError) as excinfo:
         args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_USAGE
+
+
+@pytest.mark.parametrize("command", [("validate",), ("put", "glm")])
+def test_recipes_reject_invalid_utf8_file(tmp_path, command):
+    path = tmp_path / "invalid.yaml"
+    path.write_bytes(b"\xff\xfe")
+    cli = make_cli(lambda _: pytest.fail("unexpected controller request"), tmp_path)
+    args = build_parser().parse_args(["recipes", *command, str(path)])
+
+    with pytest.raises(CliError, match="could not read .*invalid.yaml:") as excinfo:
+        args.func(cli, args)
+    assert excinfo.value.exit_code == EXIT_USAGE
+
+
+@pytest.mark.parametrize("command", [("validate",), ("put", "glm")])
+def test_recipes_reject_invalid_utf8_stdin(tmp_path, monkeypatch, command):
+    cli = make_cli(lambda _: pytest.fail("unexpected controller request"), tmp_path)
+    args = build_parser().parse_args(["recipes", *command, "-"])
+
+    with TextIOWrapper(BytesIO(b"\xff\xfe"), encoding="utf-8") as stdin:
+        monkeypatch.setattr("sys.stdin", stdin)
+        with pytest.raises(CliError, match="could not read -:") as excinfo:
+            args.func(cli, args)
     assert excinfo.value.exit_code == EXIT_USAGE
 
 
