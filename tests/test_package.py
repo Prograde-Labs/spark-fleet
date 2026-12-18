@@ -9,6 +9,7 @@ import spark_fleet
 EXPECTED_SCRIPTS = {
     "spark-fleet-controller": "spark_fleet.controller.main:main",
     "spark-fleet-agent": "spark_fleet.agent.main:main",
+    "spark-fleet": "spark_fleet.cli.main:main",
 }
 
 

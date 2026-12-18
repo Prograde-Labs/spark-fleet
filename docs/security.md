@@ -9,7 +9,8 @@ termination until authentication and encryption are designed together.
 
 | Surface | Default auth |
 | --- | --- |
-| Controller `/api/*`, `/events`, SPA | none, unless optional UI login is enabled |
+| Controller `/api/*`, `/events` | shared bearer token accepted; otherwise none unless optional UI login is enabled |
+| Controller SPA | none, unless optional UI login is enabled |
 | Controller `/v1/*` gateway | none |
 | Agent `/health` | public |
 | Agent operational routes | shared bearer token |
@@ -21,8 +22,17 @@ Every agent request except `/health` requires
 token in constant time and sends it to agents; browsers never receive it.
 Tokens must be at least 16 URL-safe characters and identical fleet-wide.
 
-The controller proxies agent container lists and logs so the UI never needs the
-agent token.
+The controller proxies agent container lists, logs, and jobs so the UI never
+needs the agent token.
+
+The controller also accepts `Authorization: Bearer <token>` on `/api/*` routes
+that check authentication and on `/events`, bypassing cookie and CSRF checks.
+Those routes reject an invalid or malformed `Authorization` header with HTTP
+401 and `WWW-Authenticate: Bearer` instead of falling back to session or open
+access. This bearer authentication does not apply to the SPA or the `/v1/*`
+gateway. `/api/config` is public, and `/api/login` still requires the UI
+password. The token grants fleet-wide control at the same trust level as the
+agents it already controls (Docker on every node).
 
 ## Optional UI login
 
@@ -33,9 +43,11 @@ enable it. Setting only one is a configuration error.
 - `/api/login` verifies the password in constant time and issues an HMAC-signed,
   HttpOnly, SameSite=strict session cookie with an expiry and a per-session CSRF
   token.
-- Mutations require the `X-CSRF-Token` header; logout also requires it.
+- Session-authenticated mutations, including logout, require the
+  `X-CSRF-Token` header.
 - `/api/session` reports auth state and returns the CSRF token for an
-  authenticated session so the SPA can recover after reload.
+  authenticated cookie session so the SPA can recover after reload. With
+  bearer authentication it reports `authenticated: true` and `csrf: null`.
 - Sessions default to 12 hours. There is no rate limiting or lockout in v1.
 - The cookie is not `Secure` because v1 is plain HTTP on the LAN. Add TLS and
   `Secure` before any wider exposure.

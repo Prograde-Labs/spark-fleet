@@ -51,6 +51,7 @@ dev = [
 [project.scripts]
 spark-fleet-controller = "spark_fleet.controller.main:main"
 spark-fleet-agent = "spark_fleet.agent.main:main"
+spark-fleet = "spark_fleet.cli.main:main"
 
 [project.urls]
 Homepage = "https://github.com/Prograde-Labs/spark-fleet"

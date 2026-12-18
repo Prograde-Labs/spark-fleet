@@ -21,7 +21,8 @@
 The controller is the only writer of fleet state. It stores nodes, recipes,
 deployments, role rows, jobs, events, metrics, inference samples, and settings in
 one SQLite database. Agents are stateless apart from their Compose project
-directory and model cache; all state changes flow through controller jobs.
+directory, model cache, and ephemeral job state. The controller coordinates
+fleet state changes and proxies agent jobs.
 
 ## Components
 
@@ -36,6 +37,19 @@ directory and model cache; all state changes flow through controller jobs.
   responses pass through while token usage and latency are recorded.
 - **UI**: Vue 3 + Vite + Tailwind SPA served by the controller. Hash routing, SSE
   for live state, mission-control styling.
+
+## CLI and agent jobs
+
+[`spark-fleet`](cli.md) is a thin CLI over the controller HTTP API. It uses the
+agent bearer token or a UI session when login is enabled. Most commands pass
+through controller responses with `--json`; commands that wait poll controller
+or agent job status through the API.
+
+One-shot container commands run on a node through the controller proxy:
+`POST /api/nodes/{node_id}/jobs` forwards to the agent's `/jobs` with the fleet
+token. The controller supplies default `spark.fleet.*` labels when they are
+omitted. These jobs are ephemeral: they are held on the agent and are not
+written to the controller jobs table or published on SSE.
 
 ## Recipe and deployment model
 

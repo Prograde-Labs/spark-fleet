@@ -97,6 +97,34 @@ Compose stack requests `gpus: all` so `nvidia-smi` is available for metrics, and
 shares the host PID namespace so NVML can see compute-app processes for GB10
 residency and compute-memory reporting.
 
+## CLI
+
+The same wheel installs a `spark-fleet` command for operators and agents:
+
+```bash
+uv tool install .
+# or
+pipx install .
+```
+
+The CLI reads settings from flags, environment, and `config.toml` (in that
+order). The default configuration path is `~/.config/spark-fleet/config.toml`
+unless `XDG_CONFIG_HOME` is set. A bearer token (`SPARK_FLEET_AGENT_TOKEN`)
+authenticates requests to the controller API and event stream. With UI login
+enabled, supply a password to use a cached session instead.
+
+```bash
+spark-fleet status
+spark-fleet --json nodes list
+spark-fleet deployments load dep-1 --wait
+spark-fleet run spark-01 --image alpine --wait -- echo hello
+spark-fleet events --type job --limit 10
+```
+
+Exit codes: 0 success, 1 controller error, 2 usage/configuration/confirmation,
+3 network, 4 authentication, 5 job failure/timeout/cancellation. See the
+[CLI reference](docs/cli.md) for the full command and configuration reference.
+
 ## Development
 
 ```sh
